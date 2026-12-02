@@ -1,18 +1,21 @@
 """Subprocess tests: all credentials, profiles and CLIs are temporary fakes."""
 
 import base64
-import fcntl
 import json
 import os
-import pty
 import select
-import termios
+import signal
 import time
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+if os.name != 'nt':
+    import fcntl
+    import pty
+    import termios
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'switch_it.py'
 
@@ -36,6 +39,7 @@ class AccountTests(unittest.TestCase):
                     if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'CODEX_'))}
         self.env.pop('NO_COLOR', None)
         self.env.update(CODEX_HOME=str(self.home), XDG_DATA_HOME=str(self.root / 'data'),
+                        SWITCH_IT_KEEP_PROCESSES='1',
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
         self.work = auth('work', 'work-token')
         (self.home / 'auth.json').write_text(json.dumps(self.work))
@@ -94,6 +98,110 @@ else:
         self.run_cli('codex', 'use', 'personal', '--no-start')
         self.assertEqual(self.read(self.home / 'switch-codex/previous.json'), self.work)
 
+    def test_codex_identity_stays_stable_without_account_id(self):
+        saved = auth('solo', 'old-token')
+        del saved['tokens']['account_id']
+        (self.home / 'auth.json').write_text(json.dumps(saved))
+        self.run_cli('codex', 'save', 'solo')
+        refreshed = auth('solo', 'new-token')
+        del refreshed['tokens']['account_id']
+        (self.home / 'auth.json').write_text(json.dumps(refreshed))
+        self.assertRegex(self.run_cli('codex', 'list').stdout, r'solo +solo@example.test +\* Selected')
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock semantics')
+    def test_codex_list_ignores_switch_lock_and_storage_guard(self):
+        self.run_cli('codex', 'save', 'work')
+        (self.home / 'config.toml').write_text('cli_auth_credentials_store = "keyring"\n')
+        with (self.home / 'switch-codex/.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn('work', self.run_cli('codex', 'list').stdout)
+            self.assertIn('Codex', self.run_cli('list').stdout)
+
+    def test_codex_add_rejects_duplicate_account(self):
+        self.run_cli('codex', 'save', 'work')
+        self.fake('codex', '''import os, pathlib
+p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+p.write_text(%r)
+''' % json.dumps(self.work))
+        self.run_cli('codex', 'add', 'personal', success=False)
+        self.assertFalse((self.home / 'switch-codex/personal.json').exists())
+
+    def test_codex_keeps_fresh_snapshot_when_reselecting_active_account(self):
+        self.run_cli('codex', 'save', 'work')
+        fresh = auth('work', 'fresh-token')
+        (self.home / 'switch-codex/work.json').write_text(json.dumps(fresh))
+        (self.home / 'auth.json').write_text(json.dumps(auth('work', 'stale-token')))
+        self.run_cli('codex', 'use', 'work', '--no-start')
+        self.assertEqual(self.read(self.home / 'switch-codex/work.json')['tokens']['access_token'],
+                         'fresh-token')
+
+    @unittest.skipIf(os.name == 'nt', 'Fake ps output uses POSIX format')
+    def test_process_detection_and_closing(self):
+        self.fake('ps', '''print("4242 1 /opt/homebrew/bin/codex app-server")
+print("4243 1 /Users/ss/.codex/packages/app-server-daemon/bin/codex daemon")
+print("4244 1 /usr/bin/sleep 60")
+print("4245 1 /Applications/Claude.app/Contents/MacOS/Claude")
+''')
+        probe = ('import sys; sys.path.insert(0, %r); '
+                 'from switch_it_lib.common import provider_processes; '
+                 'codex, claude = provider_processes("codex")[0], provider_processes("claude")[0]; '
+                 'print(codex); print(claude)' % str(SCRIPT.parent))
+        result = subprocess.run([sys.executable, '-c', probe], env=self.env, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        codex_ids, claude_ids = result.stdout.splitlines()
+        self.assertIn('4242', codex_ids)
+        self.assertIn('4243', codex_ids)
+        self.assertNotIn('4244', codex_ids)
+        self.assertIn('4245', claude_ids)
+        self.assertNotIn('4242', claude_ids)
+
+        self.fake('codex', 'import time\ntime.sleep(30)\n')
+        process = subprocess.Popen([str(self.bin / 'codex')])
+        self.addCleanup(lambda: process.poll() is None and (process.kill(), process.wait()))
+        self.fake('ps', '''import sys
+if '-o' in sys.argv:
+    print('Z')
+else:
+    print(%r)
+''' % ('%d 1 %s' % (process.pid, self.bin / 'codex')))
+        env = {key: value for key, value in self.env.items() if key != 'SWITCH_IT_KEEP_PROCESSES'}
+        close = ('import sys; sys.path.insert(0, %r); '
+                 'from switch_it_lib.common import close_provider_processes; '
+                 'close_provider_processes("codex")' % str(SCRIPT.parent))
+        result = subprocess.run([sys.executable, '-c', close], env=env, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+        self.assertIn('Closing 1 Codex process', result.stdout)
+
+    def test_codex_unreadable_profile_does_not_block_other_profiles(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        (self.home / 'switch-codex/broken.json').write_text('{not json')
+        output = self.run_cli('codex', 'list').stdout
+        self.assertIn('work', output)
+        self.assertIn('personal', output)
+        self.run_cli('codex', 'use', 'personal', '--no-start')
+        self.assertEqual(self.read(self.home / 'auth.json')['tokens']['access_token'], 'personal-token')
+
+    def test_codex_external_login_change_is_detected(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        original = self.read(self.home / 'switch-codex/personal.json')
+        self.fake('codex', '''import os, pathlib
+p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+p.write_text(%r)
+''' % json.dumps(self.work))
+        result = self.run_cli('codex', 'use', 'personal')
+        self.assertIn('another Codex session', result.stderr)
+        self.assertEqual(self.read(self.home / 'switch-codex/personal.json'), original)
+        self.assertEqual(self.read(self.home / 'auth.json'), original)
+        # The replaced login is already saved as 'work', so no previous-N duplicate.
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+        self.assertEqual(self.read(self.home / 'switch-codex/work.json'), self.work)
+
     def test_codex_failed_login_and_invalid_target_leave_current_untouched(self):
         self.run_cli('codex', 'add', 'failed', success=False, extra={'TEST_FAIL': '1'})
         self.run_cli('codex', 'use', 'missing', success=False)
@@ -102,6 +210,7 @@ else:
         self.assertFalse((self.home / 'switch-codex/failed.json').exists())
         self.assertFalse(list((self.home / 'switch-codex').glob('login-*')))
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock semantics')
     def test_codex_storage_and_lock_guards(self):
         self.run_cli('codex', 'save', 'work')
         self.run_cli('codex', 'save', 'work', success=False)
@@ -140,6 +249,7 @@ else:
         (self.claude_store / 'work/fake-login.json').unlink()
         self.run_cli('claude', 'use', 'work', success=False)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock semantics')
     def test_claude_lock_blocks_duplicate_session(self):
         self.run_cli('claude', 'add', 'work')
         with (self.claude_store / 'work/.switch-it.lock').open('w') as lock:
@@ -192,6 +302,7 @@ else:
             os.close(master)
             os.close(slave)
 
+    @unittest.skipIf(os.name == 'nt', 'PTY-based interactive test')
     def test_arrow_keys_choose_provider_then_account(self):
         self.run_cli('claude', 'add', 'personal')
         self.run_cli('claude', 'add', 'work')
@@ -201,6 +312,7 @@ else:
         self.assertFalse((self.claude_store / 'personal/launched').exists())
         self.assertIn(b'\x1b[1;36m', output)
 
+    @unittest.skipIf(os.name == 'nt', 'PTY-based interactive test')
     def test_escape_cancels_provider_menu_and_restores_terminal(self):
         self.interactive([(b'Choose a provider', b'\x1b')])
         self.assertEqual(self.read(self.home / 'auth.json'), self.work)

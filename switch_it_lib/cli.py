@@ -4,6 +4,7 @@ import sys
 import shutil
 
 from . import claude, codex
+from .constants import CLAUDE, CODEX, PROVIDERS
 from .ui import choose_provider
 
 
@@ -20,8 +21,8 @@ def main():
         codex.run(["list"])
         return claude.run(["list"])
     available = [name for name, saved in (
-        ('codex', any(codex.STORE.glob('*.json'))),
-        ('claude', any(claude.CLAUDE_STORE.glob('*/.switch-it.json'))),
+        (CODEX, any(codex.STORE.glob('*.json'))),
+        (CLAUDE, any(claude.CLAUDE_STORE.glob('*/.switch-it.json'))),
     ) if shutil.which(name) or saved]
     if not argv and not available:
         print('No providers found. Install Codex CLI or Claude Code first.')
@@ -29,8 +30,8 @@ def main():
     provider = argv.pop(0) if argv else choose_provider(available)
     if provider is None:
         return 0
-    if provider not in ("codex", "claude"):
+    if provider not in PROVIDERS:
         raise ValueError("Choose codex or claude. See switch_it --help.")
-    return codex.run(argv) if provider == "codex" else claude.run(argv)
+    return codex.run(argv) if provider == CODEX else claude.run(argv)
 
 

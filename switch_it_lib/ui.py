@@ -2,11 +2,21 @@
 
 from dataclasses import dataclass
 import os
-import select
 import shutil
 import sys
-import termios
-import tty
+import time
+
+from .constants import (
+    ALT_SCREEN_OFF, ALT_SCREEN_ON, ANSI_PREFIX, ANSI_RESET, ANSI_SUFFIX,
+    CLEAR_SCREEN, COLORS, COMPACT_EMAIL_MIN_WIDTH, COMPACT_EMAIL_RESERVE,
+    COMPACT_WIDTH, CURSOR_HIDE, CURSOR_SHOW, DEFAULT_TERMINAL_SIZE, DUMB_TERM,
+    EMAIL_COLUMN_RESERVE, EMAIL_MIN_WIDTH, ESCAPE_TIMEOUT, IS_WINDOWS,
+    KEY_ALIASES, KEY_BACKSPACE, KEY_CANCEL, KEY_CTRL_C, KEY_CTRL_D, KEY_DOWN,
+    KEY_ENTER, KEY_ESCAPE_CHARACTER, KEY_POLL_INTERVAL, KEY_UP, MAX_TABLE_WIDTH,
+    MENU_HINT, NAME_COLUMN_WIDTH, NO_COLOR_ENV, NUMBER_BUFFER_LENGTH,
+    NUMBER_HINT, POSIX_SEQUENCE_MARKERS, TABLE_BORDER_RESERVE, TERM_ENV,
+    WINDOWS_EXTENDED_PREFIXES,
+)
 
 
 @dataclass
@@ -17,9 +27,81 @@ class Account:
     detail: str = ''
 
 
+class _KeyReader:
+    """Normalize raw keystrokes into KEY_* values on POSIX and Windows.
+
+    Platform-specific modules are imported only when the terminal is entered,
+    so importing this module on Windows never requires termios/tty/select.
+    """
+
+    def __init__(self):
+        self._posix = None
+        self._msvcrt = None
+
+    def __enter__(self):
+        if IS_WINDOWS:
+            import msvcrt
+            self._msvcrt = msvcrt
+        else:
+            import select
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            previous = termios.tcgetattr(fd)
+            tty.setraw(fd)
+            self._posix = (fd, select, termios, previous)
+        sys.stdout.write(ALT_SCREEN_ON + CURSOR_HIDE)
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._posix is not None:
+            fd, _, termios, previous = self._posix
+            termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        sys.stdout.write(CURSOR_SHOW + ALT_SCREEN_OFF)
+        sys.stdout.flush()
+        return False
+
+    def read_key(self):
+        if IS_WINDOWS:
+            return self._read_windows_key()
+        return self._read_posix_key()
+
+    def _read_posix_key(self):
+        fd, select, _, _ = self._posix
+        raw = os.read(fd, 1)
+        if not raw:
+            return KEY_CANCEL
+        char = raw.decode('utf-8', 'replace')
+        if char != KEY_ESCAPE_CHARACTER:
+            return KEY_ALIASES.get(char, char)
+        if not select.select([fd], [], [], ESCAPE_TIMEOUT)[0]:
+            return KEY_CANCEL
+        second = os.read(fd, 1).decode('utf-8', 'replace')
+        if second in POSIX_SEQUENCE_MARKERS and select.select([fd], [], [], ESCAPE_TIMEOUT)[0]:
+            third = os.read(fd, 1).decode('utf-8', 'replace')
+            return KEY_ALIASES.get(char + second + third)
+        return KEY_ALIASES.get(char + second)
+
+    def _read_windows_key(self):
+        msvcrt = self._msvcrt
+        while not msvcrt.kbhit():
+            time.sleep(KEY_POLL_INTERVAL)
+        first = msvcrt.getwch()
+        if first in WINDOWS_EXTENDED_PREFIXES:
+            deadline = time.monotonic() + ESCAPE_TIMEOUT
+            while not msvcrt.kbhit() and time.monotonic() < deadline:
+                time.sleep(KEY_POLL_INTERVAL)
+            if not msvcrt.kbhit():
+                return None
+            return KEY_ALIASES.get(first + msvcrt.getwch())
+        return KEY_ALIASES.get(first, first)
+
+
 def color(text, code):
-    enabled = sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb'
-    return f'\033[{code}m{text}\033[0m' if enabled else text
+    enabled = (sys.stdout.isatty() and NO_COLOR_ENV not in os.environ
+               and os.environ.get(TERM_ENV) != DUMB_TERM)
+    return f'{ANSI_PREFIX}{code}{ANSI_SUFFIX}{text}{ANSI_RESET}' if enabled else text
 
 
 def clean(value):
@@ -32,30 +114,37 @@ def cell(value, width):
 
 
 def account_table(provider, accounts, note, focus=None):
-    width = min(shutil.get_terminal_size((88, 24)).columns, 100)
-    compact = width < 64
-    name_width = 18
-    email_width = max(12, width - 42)
-    lines = ['', '  ' + color(provider, '1;36') + color(f'  /  {len(accounts)} accounts', '2'), '']
+    width = min(shutil.get_terminal_size(DEFAULT_TERMINAL_SIZE).columns, MAX_TABLE_WIDTH)
+    compact = width < COMPACT_WIDTH
+    name_width = NAME_COLUMN_WIDTH
+    email_width = max(EMAIL_MIN_WIDTH, width - EMAIL_COLUMN_RESERVE)
+    lines = ['', '  ' + color(provider, COLORS['title']) +
+             color(f'  /  {len(accounts)} accounts', COLORS['muted']), '']
     if accounts:
         if not compact:
-            lines += ['      ' + color(cell('PROFILE', name_width) + '  ' + cell('EMAIL', email_width) + '  STATUS', '2'),
-                      '  ' + color('─' * (width - 4), '2')]
+            lines += ['      ' + color(cell('PROFILE', name_width) + '  ' +
+                                       cell('EMAIL', email_width) + '  STATUS', COLORS['muted']),
+                      '  ' + color('─' * (width - TABLE_BORDER_RESERVE), COLORS['muted'])]
         for i, account in enumerate(accounts):
             pointer = '›' if i == focus else ' '
             status = '* Selected' if account.selected else 'Saved'
+            row_color = (COLORS['selected'] if account.selected else
+                         COLORS['focus'] if i == focus else COLORS['plain'])
             if compact:
                 row = f'{pointer} {i + 1}. {account.name}  {status}'
-                lines.append('  ' + color(clean(row), '1;32' if account.selected else '1' if i == focus else '0'))
-                lines.append('     ' + cell(account.email, max(8, width - 6)).rstrip())
+                lines.append('  ' + color(clean(row), row_color))
+                lines.append('     ' + cell(account.email, max(
+                    COMPACT_EMAIL_MIN_WIDTH, width - COMPACT_EMAIL_RESERVE)).rstrip())
             else:
-                row = f'{pointer} {i + 1:<2} ' + cell(account.name, name_width) + '  ' + cell(account.email, email_width) + '  ' + status
-                lines.append(' ' + color(row, '1;32' if account.selected else '1' if i == focus else '0'))
-        lines += ['', '  ' + color(note, '2')]
+                row = (f'{pointer} {i + 1:<2} ' + cell(account.name, name_width) +
+                       '  ' + cell(account.email, email_width) + '  ' + status)
+                lines.append(' ' + color(row, row_color))
+        lines += ['', '  ' + color(note, COLORS['muted'])]
         if focus is not None and accounts[focus].detail:
-            lines.append('  ' + color(clean(accounts[focus].detail), '2'))
+            lines.append('  ' + color(clean(accounts[focus].detail), COLORS['muted']))
     else:
-        lines += ['  No saved accounts yet.', '  ' + color(f'Add one: switch_it {provider.lower()} add NAME', '36')]
+        lines += ['  No saved accounts yet.',
+                  '  ' + color(f'Add one: switch_it {provider.lower()} add NAME', COLORS['accent'])]
     return '\n'.join(lines) + '\n'
 
 
@@ -68,61 +157,46 @@ def keyboard_menu(items, render):
         return None
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError('Use an interactive terminal, or run switch_it PROVIDER use NAME.')
-    fd = sys.stdin.fileno()
-    previous = termios.tcgetattr(fd)
+
     index = 0
     number = ''
-    try:
-        tty.setraw(fd)
-        sys.stdout.write('\033[?1049h\033[?25l')
+    with _KeyReader() as reader:
         while True:
-            view = render(index) + '\n  ↑/↓ move · Enter select · Esc cancel'
+            view = render(index) + '\n' + MENU_HINT
             if number:
-                view += f' · Number: {number}'
-            sys.stdout.write('\033[H\033[2J' + view.replace('\n', '\r\n'))
+                view += NUMBER_HINT + number
+            sys.stdout.write(CLEAR_SCREEN + view.replace('\n', '\r\n'))
             sys.stdout.flush()
-            key = os.read(fd, 1)
-            if key == b'\x03':
+            key = reader.read_key()
+            if key == KEY_CTRL_C:
                 raise KeyboardInterrupt
-            if key == b'\x1b':
-                if not select.select([fd], [], [], 0.08)[0]:
-                    return None
-                sequence = os.read(fd, 1)
-                if sequence in (b'[', b'O') and select.select([fd], [], [], 0.08)[0]:
-                    direction = os.read(fd, 1)
-                    if direction == b'A':
-                        index = (index - 1) % len(items)
-                    elif direction == b'B':
-                        index = (index + 1) % len(items)
+            if key == KEY_UP:
+                index = (index - 1) % len(items)
                 number = ''
-            elif key in (b'j', b'k'):
-                index = (index + (1 if key == b'j' else -1)) % len(items)
+            elif key == KEY_DOWN:
+                index = (index + 1) % len(items)
                 number = ''
-            elif key in (b'q', b'\x04'):
+            elif key == KEY_CANCEL or key == KEY_CTRL_D:
                 return None
-            elif key in (b'\r', b'\n'):
+            elif key == KEY_ENTER:
                 if number:
                     if not 1 <= int(number) <= len(items):
                         number = ''
                         continue
                     index = int(number) - 1
                 return items[index]
-            elif key.isdigit():
-                number = (number + key.decode())[-4:]
-            elif key in (b'\x7f', b'\x08'):
+            elif key and key.isdigit():
+                number = (number + key)[-NUMBER_BUFFER_LENGTH:]
+            elif key == KEY_BACKSPACE:
                 number = number[:-1]
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        sys.stdout.write('\033[?25h\033[?1049l')
-        sys.stdout.flush()
 
 
 def choose_provider(providers):
     def render(focus):
-        lines = ['', '  ' + color('switch_it', '1;36'), '  Choose a provider', '']
+        lines = ['', '  ' + color('switch_it', COLORS['title']), '  Choose a provider', '']
         for i, name in enumerate(providers):
             text = f"  {'›' if focus == i else ' '} {i + 1}. {name.title()}"
-            lines.append(color(text, '1;36' if focus == i else '0'))
+            lines.append(color(text, COLORS['title'] if focus == i else COLORS['plain']))
         return '\n'.join(lines) + '\n'
     return keyboard_menu(providers, render)
 

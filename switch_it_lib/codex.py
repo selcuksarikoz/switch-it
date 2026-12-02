@@ -2,21 +2,29 @@
 
 import argparse
 import base64
-import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import tomllib
 
-from .common import validate_name, write_json
+from .common import acquire_lock, close_provider_processes, validate_name, write_json
+from .constants import (AUTH_FILE, CODEX, CODEX_CONFIG_FILE, CODEX_DEVICE_AUTH_FLAG,
+                        CODEX_HOME_DEFAULT, CODEX_HOME_ENV, CODEX_LOGIN_COMMAND, CODEX_STORE_DIR,
+                        CODEX_SWITCH_LOCK, CONFIG_OVERRIDE_FLAG, CREDENTIAL_STORE_FILE,
+                        CREDENTIAL_STORE_KEY, DIR_MODE, FILE_MODE, PREVIOUS_PROFILE,
+                        PROVIDER_LABELS)
 from .ui import Account, choose_account, show_accounts
 
-HOME = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve()
-STORE = HOME / "switch-codex"
-AUTH = HOME / "auth.json"
+HOME = Path(os.environ.get(CODEX_HOME_ENV, CODEX_HOME_DEFAULT)).expanduser().resolve()
+STORE = HOME / CODEX_STORE_DIR
+AUTH = HOME / AUTH_FILE
 
 
 def read_auth(path):
@@ -25,7 +33,10 @@ def read_auth(path):
     try:
         data = json.loads(path.read_text())
         tokens = data.get("tokens") or {}
-        if not isinstance(tokens, dict) or not (tokens.get("access_token") or data.get("OPENAI_API_KEY")):
+        if not isinstance(tokens, dict):
+            raise ValueError()
+        if not (tokens.get("access_token") or tokens.get("refresh_token")
+                or tokens.get("id_token") or data.get("OPENAI_API_KEY")):
             raise ValueError()
         return data
     except (ValueError, AttributeError):
@@ -41,25 +52,47 @@ def claims(data):
         return {}
 
 
+def api_key_only(data):
+    """An API key must not hide a ChatGPT identity stored in the same file."""
+    return bool(data.get("OPENAI_API_KEY")) and not claims(data).get("sub")
+
+
 def identity(data):
     if not data:
         return None
-    if data.get("OPENAI_API_KEY"):
-        return ("api", data["OPENAI_API_KEY"])
     info = claims(data)
-    workspace = (data.get("tokens") or {}).get("account_id")
+    tokens = data.get("tokens") or {}
     # JWT claims are only local labels, never a verification of token validity.
-    if info.get("sub") and workspace:
-        return ("chatgpt", info["sub"], workspace)
-    return ("token", (data.get("tokens") or {}).get("access_token"))
+    # Some logins have no account_id; sub alone still identifies the account
+    # across refreshes. Never fall back to access_token: it changes on every
+    # refresh, which would make a saved profile look like a different account.
+    if info.get("sub"):
+        return ("chatgpt", info["sub"], tokens.get("account_id"))
+    if info.get("email"):
+        return ("email", info["email"])
+    if api_key_only(data):
+        return ("api", data["OPENAI_API_KEY"])
+    if tokens.get("refresh_token"):
+        return ("refresh", tokens["refresh_token"])
+    return ("token", tokens.get("access_token"))
+
+
+def current_auth():
+    """A transiently unreadable auth.json must not break listing or switching."""
+    try:
+        return read_auth(AUTH)
+    except ValueError:
+        return None
 
 
 def label(data):
-    if data.get("OPENAI_API_KEY"):
-        return "API key"
     info = claims(data)
-    workspace = (data.get("tokens") or {}).get("account_id", "unknown")
-    return f"{info.get('email', 'ChatGPT')} / workspace {workspace}"
+    if info.get("email") or info.get("sub"):
+        workspace = (data.get("tokens") or {}).get("account_id", "unknown")
+        return f"{info.get('email', 'ChatGPT')} / workspace {workspace}"
+    if api_key_only(data):
+        return "API key"
+    return "Codex login"
 
 
 def profile(name):
@@ -68,47 +101,89 @@ def profile(name):
 
 
 def profiles():
-    return [(p.stem, read_auth(p)) for p in sorted(STORE.glob("*.json"))]
+    result = []
+    for path in sorted(STORE.glob("*.json")):
+        try:
+            result.append((path.stem, read_auth(path)))
+        except ValueError as error:
+            # One damaged snapshot must not make every other profile unusable.
+            print(f"Warning: skipping unreadable profile '{path.stem}': {error}", file=sys.stderr)
+    return result
 
 
-def preserve_current():
-    current = read_auth(AUTH)
+def canonical(names):
+    """Prefer a named profile over a 'previous' snapshot."""
+    named = [name for name in names if not name.startswith(PREVIOUS_PROFILE)]
+    return min(named or names)
+
+
+def preserve_current(only=None, as_previous=False, exclude=None):
+    """Snapshot the active login into one profile, never into the target.
+
+    `only` limits the write to the profile just launched, `exclude` keeps the
+    outgoing login out of the profile about to be activated, and `as_previous`
+    keeps an unexpected login out of named profiles entirely.
+    """
+    current = current_auth()
     if not current:
         return
     matches = [name for name, data in profiles() if identity(data) == identity(current)]
-    if not matches:
-        name = "previous"
+    if only is not None:
+        matches = [name for name in matches if name == only]
+    if exclude is not None:
+        matches = [name for name in matches if name != exclude]
+    if as_previous:
+        if matches:
+            return  # Already saved under a real name; no need for a duplicate.
+        matches = []
+    if matches:
+        matches = [canonical(matches)]
+    else:
+        name = PREVIOUS_PROFILE
         number = 1
         while profile(name).exists():
             number += 1
-            name = f"previous-{number}"
+            name = f"{PREVIOUS_PROFILE}-{number}"
         matches = [name]
         print(f"Current login saved as '{name}'.")
     for name in matches:
         write_json(profile(name), current)
 
 
+def activate(selected, selected_identity):
+    """Write the selected login and verify another writer did not replace it."""
+    for _ in range(2):
+        write_json(AUTH, selected)
+        if identity(current_auth()) == selected_identity:
+            return True
+    return False
+
+
 SELECTION_NOTE = '* Selected = current local Codex login.'
 
 
 def account_rows():
-    active = identity(read_auth(AUTH))
-    return [Account(name, 'API key' if data.get('OPENAI_API_KEY') else claims(data).get('email', 'ChatGPT'),
-                    identity(data) == active, label(data)) for name, data in profiles()]
+    active = identity(current_auth())
+    items = profiles()
+    matches = [name for name, data in items if active is not None and identity(data) == active]
+    selected = canonical(matches) if matches else None
+    return [Account(name, 'API key' if api_key_only(data) else claims(data).get('email', 'ChatGPT'),
+                    name == selected, label(data)) for name, data in items]
 
 
 def show():
     rows = account_rows()
-    show_accounts('Codex', rows, SELECTION_NOTE)
-    if identity(read_auth(AUTH)) and not any(row.selected for row in rows):
+    show_accounts(PROVIDER_LABELS[CODEX], rows, SELECTION_NOTE)
+    if identity(current_auth()) and not any(row.selected for row in rows):
         print('  Current login is not saved. Run: switch_it codex save NAME')
 
 
 def ensure_file_storage():
-    path = HOME / "config.toml"
+    path = HOME / CODEX_CONFIG_FILE
     config = tomllib.loads(path.read_text()) if path.exists() else {}
-    if config.get("cli_auth_credentials_store", "file") != "file":
-        raise ValueError('This tool requires cli_auth_credentials_store = "file" in CODEX_HOME/config.toml.')
+    if config.get(CREDENTIAL_STORE_KEY, CREDENTIAL_STORE_FILE) != CREDENTIAL_STORE_FILE:
+        raise ValueError(f'This tool requires {CREDENTIAL_STORE_KEY} = "{CREDENTIAL_STORE_FILE}" '
+                         f'in {CODEX_HOME_ENV}/config.toml.')
 
 
 def run(argv):
@@ -124,66 +199,88 @@ def run(argv):
     use.add_argument("name")
     use.add_argument("--no-start", action="store_true", help="Only change the active login")
     args = parser.parse_args(argv)
+    if args.command == "list":
+        show()  # Read-only: no storage guard, no exclusive switch lock.
+        return 0
     ensure_file_storage()
-    STORE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    STORE.chmod(0o700)
+    STORE.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
+    STORE.chmod(DIR_MODE)
     # Keep the lock for the launched CLI's lifetime: another switch must not
     # overwrite its refresh tokens. Independently started Codex is not locked.
-    lock_fd = os.open(STORE / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    lock_fd = os.open(STORE / CODEX_SWITCH_LOCK, os.O_CREAT | os.O_RDWR, FILE_MODE)
     with os.fdopen(lock_fd, "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Another switch_it codex session is running. Exit it first.") from None
-        if args.command == "list":
-            show()
-            return 0
+        acquire_lock(lock, "Another switch_it codex session is running. Exit it first.")
         if args.command in ("save", "add"):
             target = profile(args.name)
             if target.exists():
                 raise ValueError(f"Profile '{args.name}' already exists; choose another name.")
+            close_provider_processes(CODEX)
             if args.command == "save":
                 data = read_auth(AUTH)
                 if not data:
                     raise ValueError("No current file-based login. Run switch_it codex add NAME.")
             else:
-                if not shutil.which("codex"):
-                    raise ValueError("codex is not on PATH.")
+                if not shutil.which(CODEX):
+                    raise ValueError(f"{CODEX} is not on PATH.")
                 with tempfile.TemporaryDirectory(prefix="login-", dir=STORE) as temporary:
-                    command = ["codex", "-c", 'cli_auth_credentials_store="file"', "login"]
+                    command = [CODEX, CONFIG_OVERRIDE_FLAG,
+                               f'{CREDENTIAL_STORE_KEY}="{CREDENTIAL_STORE_FILE}"', CODEX_LOGIN_COMMAND]
                     if args.device_auth:
-                        command.append("--device-auth")
-                    result = subprocess.run(command, env={**os.environ, "CODEX_HOME": temporary})
+                        command.append(CODEX_DEVICE_AUTH_FLAG)
+                    result = subprocess.run(command, env={**os.environ, CODEX_HOME_ENV: str(temporary)})
                     if result.returncode:
                         return result.returncode
-                    data = read_auth(Path(temporary) / "auth.json")
+                    data = read_auth(Path(temporary) / AUTH_FILE)
                     if not data:
                         raise ValueError("Login did not produce a file-based session.")
+            duplicate = [name for name, saved in profiles() if identity(saved) == identity(data)]
+            if duplicate:
+                raise ValueError(f"This login is already saved as '{canonical(duplicate)}'. "
+                                 "Sign in to the other account in the browser or use that profile.")
             write_json(target, data)
             print(f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.")
             return 0
         if args.command == "use":
             name = args.name
         else:
-            name = choose_account('Codex', account_rows(), SELECTION_NOTE)
+            name = choose_account(PROVIDER_LABELS[CODEX], account_rows(), SELECTION_NOTE)
             if name is None:
                 return 0
         target = profile(name)
         if not target.exists():
             raise ValueError(f"Unknown profile: {name}")
-        read_auth(target)  # Validate before touching current authentication.
+        selected = read_auth(target)  # Validate before touching current authentication.
+        selected_identity = identity(selected)
         launch = not getattr(args, "no_start", False)
-        if launch and not shutil.which("codex"):
-            raise ValueError("codex is not on PATH.")
-        preserve_current()
-        selected = read_auth(target)  # May have just saved refreshed credentials.
-        write_json(AUTH, selected)
+        if launch and not shutil.which(CODEX):
+            raise ValueError(f"{CODEX} is not on PATH.")
+        close_provider_processes(CODEX)
+        current = current_auth()
+        if current is not None and identity(current) == selected_identity:
+            selected = current  # Live credentials may be fresher than the snapshot.
+        preserve_current(exclude=name)
+        if not activate(selected, selected_identity):
+            print("Error: another Codex session keeps replacing the login; "
+                  f"'{name}' was not activated. Close other Codex sessions and retry.", file=sys.stderr)
+            return 1
         print(f"Active: {name} ({label(selected)})", flush=True)
         if launch:
             try:
-                return subprocess.run(["codex"]).returncode
+                return subprocess.run([CODEX]).returncode
             finally:
-                preserve_current()
+                current = current_auth()
+                if current is not None and identity(current) == selected_identity:
+                    preserve_current(only=name)
+                else:
+                    # A separate Codex session replaced the login while ours was
+                    # running. Keep its snapshot as 'previous', never write it
+                    # over one of our named profiles, and restore the choice.
+                    preserve_current(as_previous=True)
+                    activate(selected, selected_identity)
+                    detail = f" ({label(current)})" if current else ""
+                    print("Warning: another Codex session changed the login"
+                          f"{detail}; restored '{name}'. Close other Codex "
+                          "sessions before switching.", file=sys.stderr)
         return 0
 
 

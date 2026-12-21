@@ -42,12 +42,24 @@ You can always use `uv run switch_it.py` instead of `switch_it` in the examples 
 From the project folder, run:
 
 ```sh
-./install.sh
+./install.sh cli   # Terminal command only
+./install.sh app   # Desktop tray app only
+./install.sh both  # CLI and desktop app
 ```
 
-That's it. Now you can run `switch_it` from any folder.
+Run `./install.sh` without arguments to choose `cli`, `app` or `both` interactively (Enter selects `cli`). Without an interactive terminal it defaults to `cli`, so existing automation keeps working. `./install.sh --help` prints the options.
 
-The installer builds `dist/switch_it.pyz`, checks that it starts, and installs it in `~/.local/share/switch-it/bin/`. It creates the launcher `~/.local/bin/switch_it`. If `XDG_DATA_HOME` is set, the installed archive goes under that directory instead.
+The installer detects the operating system automatically:
+
+| System | `cli` | `app` |
+| --- | --- | --- |
+| macOS | `~/.local/bin/switch_it` | `~/Applications/Switch-it.app` (open from Finder) |
+| Linux | `~/.local/bin/switch_it` | Application menu entry at `~/.local/share/applications/switch-it.desktop` |
+| Windows | `switch_it.cmd` under the path described below | Per-user Start menu shortcut named **Switch-it** |
+
+All modes build and validate `dist/switch_it.pyz`. CLI mode installs the archive in `~/.local/share/switch-it/bin/` and creates the launcher `~/.local/bin/switch_it`. Linux app mode also stores its archive and tray launcher in that data folder. `XDG_DATA_HOME` changes the data base directory, including Linux menu and icon locations. The macOS app includes its own archive. App-only mode does not create a CLI command; it leaves an existing CLI installation in place.
+
+App mode creates the launcher without starting the app. GUI dependencies download through `uv` on first launch. Linux requires a graphical desktop with an AppIndicator/GTK tray backend and its system libraries. Close and reopen an already running tray app after updating.
 
 If your terminal says `command not found: switch_it`, add this line to your `~/.zshrc` (Zsh) or `~/.bashrc` (Bash), then open a new terminal:
 
@@ -60,10 +72,14 @@ export PATH="$HOME/.local/bin:$PATH"
 Open PowerShell in the project folder and run:
 
 ```powershell
-.\install.ps1
+.\install.ps1 cli
+.\install.ps1 app
+.\install.ps1 both
 ```
 
-The installer builds `dist\switch_it.pyz`, checks that it starts, and installs the archive in `%LOCALAPPDATA%\switch-it\bin\switch_it.pyz` (or under `XDG_DATA_HOME\switch-it\bin\` if that variable is set). It creates the launcher `switch_it.cmd` in `%LOCALAPPDATA%\switch-it\bin` by default, or in `%LOCALAPPDATA%\bin` when that directory is already on your PATH. The installer prints which launcher path it chose.
+The same interactive/default selection applies to `install.ps1`. Both wrappers call the shared OS-aware Python installer; `install.sh` can also be used from Git Bash on Windows with `uv` on PATH.
+
+The installer builds `dist\switch_it.pyz`, checks that it starts, and installs the archive in `%LOCALAPPDATA%\switch-it\bin\switch_it.pyz` (or under `XDG_DATA_HOME\switch-it\bin\` if that variable is set). CLI mode creates `switch_it.cmd` in `%LOCALAPPDATA%\switch-it\bin` by default, or in `%LOCALAPPDATA%\bin` when that directory is already on your PATH. App mode creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Switch-it.lnk`, which starts the tray through hidden Windows PowerShell. The installer prints the paths it chose.
 
 If `switch_it` is not recognized, add that bin directory to your PATH and open a new terminal. The installer prints a command to copy, for example:
 
@@ -75,7 +91,7 @@ If `switch_it` is not recognized, add that bin directory to your PATH and open a
 
 ### Notes for all platforms
 
-**Run the same command whenever you update the code.** The installer replaces the existing build and launcher automatically, including an older symlink. Your saved accounts are kept separately and are not changed. No administrator rights or `sudo` are needed.
+**Run the same command whenever you update the code.** The installer replaces the selected build and launcher automatically, including an older CLI symlink. On macOS it replaces only a recognized Switch-it app; unrelated apps and app symlinks are refused, and a failed replacement restores the previous bundle. Choosing one target does not uninstall the other. Your saved accounts are kept separately and are not changed. No administrator rights or `sudo` are needed.
 
 This is a Python archive, not a native binary. `uv` is still required to run it. The installed copy does not depend on the project folder, so moving the source folder does not break the command.
 
@@ -171,7 +187,7 @@ Switching uses the same credential preservation, locks and process-closing behav
 
 Quota is fetched **only for the active Codex login**, through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). It does not start a conversation or model turn. Usage failure, expired logins, API-key logins and missing quota windows are displayed as unavailable rather than an estimated balance. Claude's CLI does not expose remaining quota through this integration, so the menu says so. The tray does not read Claude credentials or Keychain entries. A failed refresh clears old quota values so they cannot appear current or belong to a newly selected account.
 
-On macOS, build a standalone app you can open from Finder:
+To install a desktop launcher directly, use `./install.sh app` (Windows: `.\install.ps1 app`). On macOS you can also build a standalone app manually without installing it:
 
 ```sh
 uv run switch_it.py tray --build-app
@@ -282,8 +298,9 @@ This tool launches terminal CLIs. It closes the selected provider's desktop app 
 ## Project layout
 
 ```text
-install.sh                # Build and overwrite the local installation (macOS/Linux)
-install.ps1               # Build and overwrite the local installation (Windows)
+install.sh                # Choose cli/app/both (POSIX shell, including Git Bash)
+install.ps1               # Choose cli/app/both (PowerShell)
+install.py                # Shared Python installer entry point
 switch_it.py              # Executable entry point; uv metadata
 switch_it_lib/
   cli.py                  # Command routing and provider menu
@@ -295,11 +312,13 @@ switch_it_lib/
   desktop.py              # Public account snapshots and status command
   usage.py                # Codex app-server quota reader
   bundle.py               # Self-contained macOS .app builder
+  installer.py            # OS detection, CLI and desktop launcher installation
   __init__.py
 tests/
   test_switch_it.py       # Tests with fake CLIs and temporary account data
   test_tray.py            # Account snapshots, quota protocol, app packaging
   test_tray_gui.py        # Opt-in native macOS menu smoke test, with fake accounts
+  test_installer.py       # Install modes, updates, rollback and platform launchers
 ```
 
 Run tests:

@@ -7,13 +7,15 @@ IS_WINDOWS = os.name == 'nt'
 # Providers
 CODEX = 'codex'
 CLAUDE = 'claude'
-PROVIDERS = (CODEX, CLAUDE)
-PROVIDER_LABELS = {CODEX: 'Codex', CLAUDE: 'Claude'}
+AGY = 'agy'
+PROVIDERS = (CODEX, CLAUDE, AGY)
+PROVIDER_LABELS = {CODEX: 'Codex', CLAUDE: 'Claude', AGY: 'Antigravity'}
 
 # Environment variables
 CODEX_HOME_ENV = 'CODEX_HOME'
 XDG_DATA_HOME_ENV = 'XDG_DATA_HOME'
 CLAUDE_CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR'
+AGY_FORCE_FILE_ENV = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
 KEEP_PROCESSES_ENV = 'SWITCH_IT_KEEP_PROCESSES'
 NO_COLOR_ENV = 'NO_COLOR'
 TERM_ENV = 'TERM'
@@ -45,6 +47,18 @@ CLAUDE_AUTH_OVERRIDES = (
     'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'ANTHROPIC_PROFILE',
     'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
 )
+
+# Antigravity storage
+AGY_TOKEN_DIR_DEFAULT = '~/.gemini/antigravity-cli'
+AGY_TOKEN_FILE = 'antigravity-oauth-token'
+AGY_STORE_DIR = 'agy'
+AGY_SWITCH_LOCK = '.switch-it.lock'
+AGY_LOGIN_COMMAND = ('login',)
+AGY_LOGIN_NO_BROWSER_FLAG = '--no-browser'
+AGY_KEYCHAIN_SERVICE = 'gemini'
+AGY_KEYCHAIN_ACCOUNT = 'antigravity'
+AGY_KEYCHAIN_PREFIX = 'go-keyring-base64:'
+AGY_KEYCHAIN_TIMEOUT = 15
 
 # Profile names
 NAME_PATTERN = r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}'
@@ -80,6 +94,16 @@ PROCESS_MATCHERS = {
             CLAUDE + ' packages',
             'anthropic' + CLAUDE,
             CLAUDE + ' code',
+        ),
+    },
+    AGY: {
+        'executables': (AGY, 'antigravity'),
+        'prefixes': (AGY + '-', 'antigravity'),
+        'markers': (
+            'antigravity.app',
+            'antigravity.exe',
+            'antigravity-cli',
+            'jetski-standalone',
         ),
     },
 }
@@ -131,6 +155,8 @@ COLORS = {
     'title': '1;36',
     'codex': '1;36',
     'claude': '1;35',
+    'agy': '1;34',
+    'antigravity': '1;34',
     'accent': '36',
     'muted': '2',
     'selected': '1;32',

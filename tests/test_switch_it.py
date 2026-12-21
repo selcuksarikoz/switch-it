@@ -97,6 +97,136 @@ else:
         self.run_cli('codex', 'add', 'personal')
         self.run_cli('codex', 'use', 'personal', '--no-start')
         self.assertEqual(self.read(self.home / 'switch-codex/previous.json'), self.work)
+        self.assertNotIn('previous', self.run_cli('codex', 'list').stdout)
+
+    def test_codex_reselecting_active_account_does_not_create_previous(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        for name in ('personal', 'personal', 'work', 'work'):
+            self.run_cli('codex', 'use', name, '--no-start')
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+        self.assertFalse((self.home / 'switch-codex/previous-2.json').exists())
+
+    def test_codex_hides_and_prunes_duplicate_previous_snapshots(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        personal = self.read(self.home / 'switch-codex/personal.json')
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(self.work))
+        (self.home / 'switch-codex/previous-2.json').write_text(json.dumps(personal))
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('work', listed)
+        self.assertIn('personal', listed)
+        self.assertNotIn('previous', listed)
+        self.run_cli('codex', 'use', 'work', '--no-start')
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+        self.assertFalse((self.home / 'switch-codex/previous-2.json').exists())
+
+    def test_codex_save_replaces_matching_previous_snapshot(self):
+        (self.home / 'switch-codex').mkdir()
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(self.work))
+        self.run_cli('codex', 'save', 'work')
+        self.assertEqual(self.read(self.home / 'switch-codex/work.json'), self.work)
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+
+    def test_codex_repeated_switches_keep_only_named_profiles(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        for name in ('personal', 'work', 'personal', 'work'):
+            self.run_cli('codex', 'use', name)
+        saved = sorted(p.name for p in (self.home / 'switch-codex').glob('*.json'))
+        self.assertEqual(saved, ['personal.json', 'work.json'])
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('2 accounts', listed)
+        self.assertNotIn('previous', listed)
+        self.assertRegex(listed, r'work +work@example.test +\* Selected')
+
+    def test_codex_reselecting_active_account_with_launch_refreshes_without_previous(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'use', 'work')
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+        self.assertEqual(self.read(self.home / 'switch-codex/work.json')['tokens']['access_token'],
+                         'refreshed')
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('1 accounts', listed)
+        self.assertRegex(listed, r'work +work@example.test +\* Selected')
+
+    def test_codex_list_is_read_only_and_use_prunes_previous_duplicates(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(self.work))
+        (self.home / 'switch-codex/previous-2.json').write_text(json.dumps(self.work))
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('2 accounts', listed)
+        self.assertNotIn('previous', listed)
+        self.assertTrue((self.home / 'switch-codex/previous.json').exists())
+        self.assertTrue((self.home / 'switch-codex/previous-2.json').exists())
+        self.run_cli('codex', 'use', 'personal', '--no-start')
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+        self.assertFalse((self.home / 'switch-codex/previous-2.json').exists())
+
+    def test_codex_keeps_single_hidden_snapshot_for_unregistered_login(self):
+        self.run_cli('codex', 'save', 'work')
+        stranger = auth('stranger', 'stranger-token')
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(stranger))
+        (self.home / 'switch-codex/previous-2.json').write_text(json.dumps(stranger))
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('1 accounts', listed)
+        self.assertNotIn('previous', listed)
+        self.run_cli('codex', 'use', 'work', '--no-start')
+        self.assertEqual(self.read(self.home / 'switch-codex/previous.json'), stranger)
+        self.assertFalse((self.home / 'switch-codex/previous-2.json').exists())
+
+    def test_codex_add_promotes_matching_previous_snapshot(self):
+        (self.home / 'switch-codex').mkdir()
+        personal = auth('personal', 'personal-token')
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(personal))
+        self.run_cli('codex', 'add', 'personal')
+        self.assertEqual(self.read(self.home / 'switch-codex/personal.json'), personal)
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+
+    def test_codex_previous_prefixed_real_names_stay_visible_and_are_kept(self):
+        self.run_cli('codex', 'save', 'previous-work')
+        (self.home / 'switch-codex/previous.json').write_text(json.dumps(self.work))
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('previous-work', listed)
+        self.assertIn('1 accounts', listed)
+        self.run_cli('codex', 'use', 'previous-work', '--no-start')
+        self.assertTrue((self.home / 'switch-codex/previous-work.json').exists())
+        self.assertFalse((self.home / 'switch-codex/previous.json').exists())
+
+    def test_codex_save_rejects_duplicate_named_account(self):
+        self.run_cli('codex', 'save', 'work')
+        result = self.run_cli('codex', 'save', 'other', success=False)
+        self.assertIn("already saved as 'work'", result.stderr)
+        self.assertFalse((self.home / 'switch-codex/other.json').exists())
+
+    def test_codex_external_unsaved_login_is_preserved_hidden_and_restored(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        selected = self.read(self.home / 'switch-codex/personal.json')
+        stranger = auth('stranger', 'stranger-token')
+        self.fake('codex', '''import os, pathlib
+p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+p.write_text(%r)
+''' % json.dumps(stranger))
+        result = self.run_cli('codex', 'use', 'personal')
+        self.assertIn('another Codex session', result.stderr)
+        self.assertEqual(self.read(self.home / 'switch-codex/previous.json'), stranger)
+        self.assertEqual(self.read(self.home / 'auth.json'), selected)
+        listed = self.run_cli('codex', 'list').stdout
+        self.assertIn('2 accounts', listed)
+        self.assertNotIn('previous', listed)
+
+    def test_codex_interactive_menu_hides_previous_snapshots(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('codex', 'add', 'personal')
+        (self.home / 'switch-codex/previous.json').write_text(
+            json.dumps(auth('stranger', 'stranger-token')))
+        output = self.interactive([(b'Choose a provider', b'\r'),
+                                   (b'PROFILE', b'\x1b')])
+        self.assertIn(b'work', output)
+        self.assertIn(b'personal', output)
+        self.assertNotIn(b'previous', output.lower())
 
     def test_codex_identity_stays_stable_without_account_id(self):
         saved = auth('solo', 'old-token')

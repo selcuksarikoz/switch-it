@@ -180,11 +180,11 @@ For **Claude**, it marks the profile you last launched with `switch_it`. It does
 
 ## How accounts are kept separate
 
-Codex normally has one active login file. This tool saves a copy for each account. Before switching, it saves the latest version of the outgoing login, including refreshed tokens. If that account has no saved name, it is preserved as `previous` (or `previous-2`, etc.). After the launched CLI exits, its updated login is saved again.
+Codex normally has one active login file. This tool saves a copy for each account. Before switching, it saves the latest version of the outgoing login, including refreshed tokens. If that account has no saved name, it is preserved internally as `previous` (or `previous-2`, etc.). These internal snapshots are hidden from the account list, are never created for an account that already has a saved name, and duplicates of named accounts are removed on the next switch or save. After the launched CLI exits, its updated login is saved again.
 
 Claude uses a separate `CLAUDE_CONFIG_DIR` for each account. Those directories stay at the same paths because Claude's macOS Keychain entries are tied to them. Failed login folders are kept so you can retry with `switch_it claude login NAME`.
 
-Neither provider discovers old logins or accounts in your browser. Only accounts you explicitly add or save appear in the list.
+Neither provider discovers old logins or accounts in your browser. Only named accounts you explicitly add or save appear in the list.
 
 ### Other open provider processes
 

@@ -111,10 +111,41 @@ def profiles():
     return result
 
 
+def is_previous(name):
+    """True for internal snapshots such as 'previous' and 'previous-2'."""
+    if not name.startswith(PREVIOUS_PROFILE):
+        return False
+    suffix = name[len(PREVIOUS_PROFILE):]
+    return suffix == "" or (suffix.startswith("-") and suffix[1:].isdigit())
+
+
+def profile_order(name):
+    if not is_previous(name):
+        return (0, 0, name)
+    suffix = name[len(PREVIOUS_PROFILE):]
+    number = int(suffix[1:]) if suffix else 1
+    return (1, number, name)
+
+
+def named_profiles():
+    return [(name, data) for name, data in profiles() if not is_previous(name)]
+
+
 def canonical(names):
     """Prefer a named profile over a 'previous' snapshot."""
-    named = [name for name in names if not name.startswith(PREVIOUS_PROFILE)]
-    return min(named or names)
+    return min(names, key=profile_order)
+
+
+def prune_previous_duplicates():
+    """Drop internal 'previous' snapshots already covered by a saved profile."""
+    items = sorted(profiles(), key=lambda item: profile_order(item[0]))
+    seen = set()
+    for name, data in items:
+        current = identity(data)
+        if is_previous(name) and current in seen:
+            profile(name).unlink(missing_ok=True)
+        else:
+            seen.add(current)
 
 
 def preserve_current(only=None, as_previous=False, exclude=None):
@@ -127,27 +158,31 @@ def preserve_current(only=None, as_previous=False, exclude=None):
     current = current_auth()
     if not current:
         return
-    matches = [name for name, data in profiles() if identity(data) == identity(current)]
+    current_identity = identity(current)
+    matches = [name for name, data in profiles() if identity(data) == current_identity]
     if only is not None:
-        matches = [name for name in matches if name == only]
+        if only in matches:
+            write_json(profile(only), current)
+        return
     if exclude is not None:
+        if exclude in matches:
+            # The login is already saved as the profile we are switching to.
+            # Excluding it must not fall through to a 'previous' duplicate.
+            return
         matches = [name for name in matches if name != exclude]
     if as_previous:
         if matches:
             return  # Already saved under a real name; no need for a duplicate.
-        matches = []
     if matches:
-        matches = [canonical(matches)]
-    else:
-        name = PREVIOUS_PROFILE
-        number = 1
-        while profile(name).exists():
-            number += 1
-            name = f"{PREVIOUS_PROFILE}-{number}"
-        matches = [name]
-        print(f"Current login saved as '{name}'.")
-    for name in matches:
-        write_json(profile(name), current)
+        write_json(profile(canonical(matches)), current)
+        return
+    name = PREVIOUS_PROFILE
+    number = 1
+    while profile(name).exists():
+        number += 1
+        name = f"{PREVIOUS_PROFILE}-{number}"
+    print(f"Current login saved as '{name}'.")
+    write_json(profile(name), current)
 
 
 def activate(selected, selected_identity):
@@ -164,7 +199,7 @@ SELECTION_NOTE = '* Selected = current local Codex login.'
 
 def account_rows():
     active = identity(current_auth())
-    items = profiles()
+    items = named_profiles()
     matches = [name for name, data in items if active is not None and identity(data) == active]
     selected = canonical(matches) if matches else None
     return [Account(name, 'API key' if api_key_only(data) else claims(data).get('email', 'ChatGPT'),
@@ -210,6 +245,7 @@ def run(argv):
     lock_fd = os.open(STORE / CODEX_SWITCH_LOCK, os.O_CREAT | os.O_RDWR, FILE_MODE)
     with os.fdopen(lock_fd, "w") as lock:
         acquire_lock(lock, "Another switch_it codex session is running. Exit it first.")
+        prune_previous_duplicates()
         if args.command in ("save", "add"):
             target = profile(args.name)
             if target.exists():
@@ -233,11 +269,12 @@ def run(argv):
                     data = read_auth(Path(temporary) / AUTH_FILE)
                     if not data:
                         raise ValueError("Login did not produce a file-based session.")
-            duplicate = [name for name, saved in profiles() if identity(saved) == identity(data)]
+            duplicate = [name for name, saved in named_profiles() if identity(saved) == identity(data)]
             if duplicate:
                 raise ValueError(f"This login is already saved as '{canonical(duplicate)}'. "
                                  "Sign in to the other account in the browser or use that profile.")
             write_json(target, data)
+            prune_previous_duplicates()
             print(f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.")
             return 0
         if args.command == "use":

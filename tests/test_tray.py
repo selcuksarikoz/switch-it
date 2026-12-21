@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from switch_it_lib import claude, codex, desktop, usage
+from switch_it_lib import agy, claude, codex, desktop, tray, usage
 from switch_it_lib.bundle import build_app
-from test_switch_it import auth
+from test_switch_it import agy_auth, auth
 
 
 class DesktopTests(unittest.TestCase):
@@ -28,9 +28,15 @@ class DesktopTests(unittest.TestCase):
         self.store.mkdir()
         self.claude = self.root / "claude"
         self.claude.mkdir()
+        self.agy = self.root / "agy-store"
+        self.agy.mkdir()
+        self.agy_token = self.root / "agy-home/antigravity-oauth-token"
+        self.agy_token.parent.mkdir()
         for module, attribute, value in (
             (codex, "HOME", self.home), (codex, "STORE", self.store),
             (codex, "AUTH", self.home / "auth.json"), (claude, "CLAUDE_STORE", self.claude),
+            (agy, "STORE", self.agy), (agy, "TOKEN", self.agy_token),
+            (agy, "KEYCHAIN_SUPPORTED", False),
         ):
             change = patch.object(module, attribute, value)
             change.start()
@@ -41,6 +47,15 @@ class DesktopTests(unittest.TestCase):
         (self.claude / "personal").mkdir()
         (self.claude / "personal/.switch-it.json").write_text('{"email":"personal@example.test"}')
         (self.claude / "selected.json").write_text('{"name":"personal"}')
+        request = patch.object(desktop, 'claude_limits', side_effect=desktop.UsageUnavailable('Fake Claude quota unavailable'))
+        request.start()
+        self.addCleanup(request.stop)
+        request = patch.object(desktop, 'agy_limits', side_effect=desktop.AgyUsageUnavailable('Fake Antigravity quota unavailable'))
+        request.start()
+        self.addCleanup(request.stop)
+        self.agy_work = agy_auth("work@example.test", "agy-private-token")
+        self.agy_token.write_text(json.dumps(self.agy_work))
+        (self.agy / "work.json").write_text(json.dumps(self.agy_work))
 
     def test_snapshot_is_local_read_only_and_contains_no_credentials(self):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -49,11 +64,28 @@ class DesktopTests(unittest.TestCase):
         request.assert_not_called()
         self.assertTrue(result["codex"]["accounts"][0]["selected"])
         self.assertTrue(result["claude"]["accounts"][0]["selected"])
+        self.assertTrue(result["agy"]["accounts"][0]["selected"])
         encoded = json.dumps(result)
-        for secret in ("private-access-token", "refresh_token", "id_token", "OPENAI_API_KEY"):
+        for secret in ("private-access-token", "refresh_token", "id_token",
+                       "OPENAI_API_KEY", "agy-private-token", "fake-refresh"):
             self.assertNotIn(secret, encoded)
         after = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
+
+    def test_agy_keychain_value_roundtrip_and_redaction(self):
+        data = agy_auth("Work@Example.test", "agy-private-token")
+        encoded = agy.encode_keychain_value(data)
+        self.assertTrue(encoded.startswith("go-keyring-base64:"))
+        self.assertEqual(agy.decode_keychain_value(encoded), data)
+        self.assertEqual(agy.identity(data), ("email", "work@example.test"))
+        self.assertEqual(agy.label(data), "Work@Example.test")
+        self.assertNotIn("agy-private-token", agy.label(data))
+        with self.assertRaises(ValueError):
+            agy.decode_keychain_value("go-keyring-base64:not-base64!")
+        with self.assertRaises(ValueError):
+            agy.parse_token('{"token":{}}')
+        with self.assertRaises(ValueError):
+            agy.decode_keychain_value(agy_auth("x@example.test", "t")['token']['access_token'])
 
     def test_account_changed_during_usage_drops_outgoing_limits(self):
         def limits():
@@ -64,6 +96,34 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(result["codex"]["usage"]["buckets"], [])
         self.assertIn("changed", result["codex"]["usage"]["error"])
         self.assertFalse(any(row["selected"] for row in result["codex"]["accounts"]))
+
+    def test_claude_usage_refresh_and_profile_change_discard_outgoing_quota(self):
+        buckets = [{'name': 'Claude session', 'plan': None, 'credits': None, 'windows': []}]
+        with patch.object(desktop, 'codex_limits', return_value=[]), \
+                patch.object(desktop, 'claude_limits', return_value=buckets) as request:
+            result = desktop.snapshot(True)
+        request.assert_called_once_with((self.claude / 'personal').resolve())
+        self.assertEqual(result['claude']['usage']['buckets'], buckets)
+        def change_profile(directory):
+            (self.claude / 'selected.json').unlink()
+            return buckets
+        with patch.object(desktop, 'codex_limits', return_value=[]), \
+                patch.object(desktop, 'claude_limits', side_effect=change_profile):
+            result = desktop.snapshot(True)
+        self.assertEqual(result['claude']['usage']['buckets'], [])
+        self.assertIn('changed', result['claude']['usage']['error'])
+        self.assertFalse(any(row['selected'] for row in result['claude']['accounts']))
+
+    def test_antigravity_quota_cannot_cross_accounts_during_refresh(self):
+        original = {'access_token': 'private-token', 'email': 'one@example.test'}
+        other = {'access_token': 'other-private-token', 'email': 'two@example.test'}
+        with patch.object(desktop, 'codex_limits', return_value=[]), \
+                patch.object(desktop, 'agy_limits', return_value=[{'name': 'outgoing quota'}]), \
+                patch.object(desktop, '_agy_current_auth', side_effect=[original, other, other]):
+            data = desktop.snapshot(True)
+        self.assertEqual(data['agy']['usage']['buckets'], [])
+        self.assertIn('changed', data['agy']['usage']['error'])
+        self.assertNotIn('private-token', json.dumps(data))
 
     def test_usage_error_is_redacted_and_accounts_stay_available(self):
         with patch.object(desktop, "codex_limits", side_effect=ValueError("private-access-token")):
@@ -97,6 +157,118 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(result["codex"]["current"])
         self.assertIn("Sign in", result["codex"]["usage"]["error"])
         self.assertNotIn("private path", json.dumps(result))
+
+    def test_damaged_agy_profile_and_credentials_do_not_crash_snapshot(self):
+        (self.agy / "broken.json").write_text("{not json")
+        self.assertEqual([row.name for row in agy.account_rows()], ["work"])
+        self.agy_token.write_text("{not json")
+        result = desktop.snapshot()
+        self.assertEqual(result["agy"]["accounts"][0]["name"], "work")
+        self.assertFalse(result["agy"]["accounts"][0]["selected"])
+        self.assertIsNone(result["agy"]["current"])
+
+    @unittest.skipIf(os.name == "nt", "Fake security uses a POSIX shebang")
+    def test_agy_keychain_read_and_write_use_security_without_argv_secret(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            state = root / "secret"
+            argv_log = root / "argv"
+            security = bin_dir / "security"
+            security.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''
+                import os, pathlib, sys
+                state = pathlib.Path(os.environ['TEST_SECURITY_STORE'])
+                argv = pathlib.Path(os.environ['TEST_SECURITY_ARGV'])
+                with argv.open('a') as stream:
+                    stream.write('\\n'.join(sys.argv[1:]) + '\\n---\\n')
+                if sys.argv[1] == 'find-generic-password':
+                    if not state.exists():
+                        print('security: SecKeychainSearchCopyNext: The specified item could not be found.', file=sys.stderr)
+                        sys.exit(44)
+                    print(state.read_text())
+                elif sys.argv[1] == 'add-generic-password':
+                    lines = sys.stdin.read().splitlines()
+                    assert len(lines) == 2 and lines[0] == lines[1]
+                    state.write_text(lines[0])
+                else:
+                    sys.exit(2)
+            '''))
+            security.chmod(0o755)
+            token = root / "token"
+            with patch.dict(os.environ, {
+                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "",
+                    "TEST_SECURITY_STORE": str(state), "TEST_SECURITY_ARGV": str(argv_log)}), \
+                    patch.object(agy, "KEYCHAIN_SUPPORTED", True), \
+                    patch.object(agy, "TOKEN", token), \
+                    patch.object(agy, "STORE", self.agy):
+                self.assertIsNone(agy.current_auth())
+                data = agy_auth("keychain@example.test", "keychain-private-token")
+                agy.write_current(data)
+                self.assertEqual(agy.current_auth(), data)
+                arguments = argv_log.read_text()
+                self.assertIn("-s\ngemini", arguments)
+                self.assertIn("-a\nantigravity", arguments)
+                self.assertNotIn("keychain-private-token", arguments)
+                self.assertNotIn("go-keyring-base64", arguments)
+                self.assertIn("go-keyring-base64:", state.read_text())
+                # When Keychain has no item, Antigravity can read its token file.
+                state.unlink()
+                with patch.object(agy, "KEYCHAIN_SUPPORTED", False):
+                    agy.write_current(data)
+                self.assertEqual(agy.current_auth(), data)
+                updated = agy_auth("file@example.test", "file-private-token")
+                with patch.dict(os.environ, {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "0"}):
+                    agy.write_current(updated)
+                    self.assertFalse(state.exists())
+                    self.assertEqual(agy.current_auth(), updated)
+
+    def test_tray_menu_labels_antigravity_and_switches_it(self):
+        import queue
+        import threading
+        from types import SimpleNamespace
+
+        class Item:
+            def __init__(self, text, action=None, **kwargs):
+                self.text, self.action, self.kwargs = text, action, kwargs
+
+        class Menu:
+            SEPARATOR = object()
+
+            def __call__(self, *entries):
+                return list(entries)
+
+        app = object.__new__(tray.TrayApp)
+        app.api = SimpleNamespace(MenuItem=Item, Menu=Menu())
+        app.interval = 1
+        app.busy = False
+        app.message = "Ready"
+        app.stopping = threading.Event()
+        app.commands = queue.Queue()
+        app.data = {
+            "codex": {"accounts": [], "current": None, "error": None,
+                      "usage": {"buckets": [], "error": "None"}},
+            "claude": {"accounts": [], "error": None,
+                       "usage": {"buckets": [], "error": "None"}},
+            "agy": {"accounts": [{"name": "work", "email": "work@example.test", "selected": True}],
+                    "current": "work@example.test", "error": None,
+                    "usage": {"buckets": [], "error": "Antigravity usage is not fetched by switch-it."}},
+            "updated_at": "2026-01-01T12:34:56+00:00",
+        }
+        texts = [entry.text for entry in app.menu() if isinstance(entry, Item)]
+        self.assertIn("Antigravity", texts)
+        self.assertIn("work · work@example.test", texts)
+        self.assertNotIn("Agy", texts)
+        app.commands.put(("agy", "work"))
+        app.commands.put(None)
+        published = {}
+        app.publish = lambda data, message: published.update(data=data, message=message)
+        with patch.object(tray.agy, "run", return_value=0) as switch, \
+                patch.object(tray, "snapshot", return_value=app.data):
+            app.work()
+        switch.assert_called_once_with(["use", "work", "--no-start"])
+        self.assertEqual(published["message"], "Selected Antigravity: work")
 
 
 class UsageTests(unittest.TestCase):
@@ -177,6 +349,8 @@ class BundleTests(unittest.TestCase):
             contents = destination / "Contents"
             info = plistlib.loads((contents / "Info.plist").read_bytes())
             self.assertTrue(info["LSUIElement"])
+            self.assertEqual(info['CFBundleIconFile'], 'switch-it.icns')
+            self.assertTrue((contents / 'Resources/switch-it.icns').read_bytes().startswith(b'icns'))
             archive = contents / "Resources/switch_it.pyz"
             with zipfile.ZipFile(archive) as bundle:
                 self.assertIn("switch_it_lib/tray.py", bundle.namelist())

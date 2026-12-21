@@ -1,0 +1,174 @@
+"""Read the selected Claude profile's quota without running a model turn.
+
+The OAuth usage endpoint is an internal Claude Code endpoint, so failures are
+reported as unavailable. Credentials stay in memory and are never refreshed or
+written by switch-it.
+"""
+
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import hashlib
+import json
+import math
+import subprocess
+import sys
+import time
+import unicodedata
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from . import claude
+from .common import validate_name
+from .constants import CLAUDE_SELECTED_FILE
+
+
+class UsageUnavailable(ValueError):
+    """A public error message containing no provider response or credentials."""
+
+
+_cache = {}
+_CACHE_SECONDS = 300
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward a profile's bearer token to another URL.
+        return None
+
+
+def selected_profile():
+    path = claude.CLAUDE_STORE / CLAUDE_SELECTED_FILE
+    if not path.exists():
+        return None
+    value = json.loads(path.read_text())
+    name = value.get('name') if isinstance(value, dict) else None
+    if not isinstance(name, str):
+        raise UsageUnavailable('Select a Claude profile to see usage.')
+    validate_name(name)
+    directory = (claude.CLAUDE_STORE / name).resolve()
+    if directory.parent != claude.CLAUDE_STORE.resolve() or not directory.is_dir():
+        raise UsageUnavailable('Select a Claude profile to see usage.')
+    return directory
+
+
+def _credentials(directory):
+    if sys.platform == 'darwin':
+        # Match CLAUDE_CONFIG_DIR passed by claude_env; never fall back to the
+        # default service, which could belong to an entirely different account.
+        config = unicodedata.normalize('NFC', str(directory.resolve()))
+        suffix = hashlib.sha256(config.encode()).hexdigest()[:8]
+        result = subprocess.run(
+            ['/usr/bin/security', 'find-generic-password', '-s',
+             'Claude Code-credentials-' + suffix, '-w'],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0:
+            raw = result.stdout.strip()
+            # Some Keychain versions expose the JSON as a hex-encoded string.
+            if not raw.startswith('{'):
+                raw = bytes.fromhex(raw).decode('utf-8')
+            return json.loads(raw)
+        if result.returncode != 44:  # Item not found; permission denial is final.
+            raise UsageUnavailable('Allow Claude profile access in Keychain to see usage.')
+    path = directory / '.credentials.json'
+    if not path.is_file():
+        raise UsageUnavailable('Claude credentials unavailable. Sign in to this profile again.')
+    return json.loads(path.read_text())
+
+
+def normalize_limits(data, plan=None):
+    if not isinstance(data, dict):
+        raise UsageUnavailable('Claude returned an unsupported usage response.')
+    buckets = []
+    for key, title, minutes in (
+        ('five_hour', 'Claude session', 300),
+        ('seven_day', 'Claude weekly', 10080),
+        ('seven_day_opus', 'Claude Opus', 10080),
+        ('seven_day_sonnet', 'Claude Sonnet', 10080),
+        ('seven_day_oauth_apps', 'Claude OAuth apps', 10080),
+    ):
+        window = data.get(key)
+        if not isinstance(window, dict):
+            continue
+        used = window.get('utilization')
+        if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used):
+            continue
+        reset = None
+        if isinstance(window.get('resets_at'), str):
+            try:
+                date = datetime.fromisoformat(window['resets_at'].replace('Z', '+00:00'))
+                if date.tzinfo is not None:
+                    reset = int(date.timestamp())
+            except (ValueError, OverflowError, OSError):
+                pass
+        buckets.append({'name': title, 'plan': plan if not buckets and isinstance(plan, str) else None,
+                        'credits': None, 'windows': [{
+                            'window': key, 'remaining_percent': round(max(0, min(100, 100 - used)), 1),
+                            'duration_minutes': minutes, 'resets_at': reset,
+                        }]})
+    if not buckets:
+        raise UsageUnavailable('No Claude quota windows returned for this profile.')
+    return buckets
+
+
+def _retry_seconds(value):
+    try:
+        seconds = float(value)
+        return max(_CACHE_SECONDS, seconds) if math.isfinite(seconds) else _CACHE_SECONDS
+    except (ValueError, TypeError):
+        try:
+            return max(_CACHE_SECONDS, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return _CACHE_SECONDS
+
+
+def claude_limits(directory, timeout=15):
+    try:
+        # Honor the same authentication-override guard as profile switching.
+        claude.claude_env(directory)
+        credentials = _credentials(directory)
+        oauth = credentials.get('claudeAiOauth') if isinstance(credentials, dict) else None
+        token = oauth.get('accessToken') if isinstance(oauth, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise UsageUnavailable('Claude credentials unavailable. Sign in to this profile again.')
+        expires = oauth.get('expiresAt')
+        if isinstance(expires, (int, float)) and expires / 1000 <= time.time():
+            raise UsageUnavailable('Claude login expired. Open this profile in Claude to renew it.')
+        identity = (str(directory), hashlib.sha256(token.encode()).hexdigest())
+        now = time.monotonic()
+        cached = _cache.get(identity)
+        if cached and cached[0] > now:
+            if cached[2]:
+                raise UsageUnavailable(cached[2])
+            return cached[1]
+        # Keep only live entries and no raw credentials in the cache.
+        for key in list(_cache):
+            if _cache[key][0] <= now:
+                del _cache[key]
+        request = Request('https://api.anthropic.com/api/oauth/usage', headers={
+            'Authorization': 'Bearer ' + token, 'Accept': 'application/json',
+            'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': 'switch-it/1.0',
+        })
+        try:
+            with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+                buckets = normalize_limits(json.load(response), oauth.get('subscriptionType'))
+        except HTTPError as error:
+            if error.code == 429:
+                message = 'Claude usage is rate limited. Wait a few minutes before refreshing.'
+                _cache[identity] = (now + _retry_seconds(error.headers.get('Retry-After')), None, message)
+            elif error.code in (401, 403):
+                message = 'Claude usage access denied. Sign in to this profile again.'
+            else:
+                message = 'Claude usage unavailable. Try again later.'
+            error.close()
+            raise UsageUnavailable(message) from None
+        latest = _credentials(directory)
+        latest_oauth = latest.get('claudeAiOauth') if isinstance(latest, dict) else None
+        if not isinstance(latest_oauth, dict) or latest_oauth.get('accessToken') != token:
+            raise UsageUnavailable('Claude login changed during refresh. Refresh again.')
+        _cache[identity] = (now + _CACHE_SECONDS, buckets, None)
+        return buckets
+    except UsageUnavailable:
+        raise
+    except (OSError, URLError, subprocess.TimeoutExpired, ValueError, UnicodeError, AttributeError):
+        raise UsageUnavailable('Claude usage unavailable. Check login, Keychain access and connection.') from None

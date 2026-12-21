@@ -1,6 +1,7 @@
 """Install the same validated archive as a CLI, desktop app, or both."""
 
 import os
+from importlib.resources import files
 from pathlib import Path
 import shlex
 import shutil
@@ -65,17 +66,12 @@ def linux_app(uv, archive, data_home):
     launcher = ('#!/bin/sh\nexport PATH=' + shlex.quote(search) + ':"$PATH"\nexec ' +
                 shlex.join(gui_command(uv, archive)) + '\n')
     replace_file(runner, launcher.encode(), 0o755)
-    icon = data_home / 'icons/hicolor/scalable/apps/switch-it.svg'
-    replace_file(icon, (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-        '<rect x="2" y="2" width="60" height="60" rx="16" fill="#176b60"/>'
-        '<path d="M16 23h31m-8-8 8 8-8 8M48 42H17m8-8-8 8 8 8" '
-        'fill="none" stroke="white" stroke-width="5"/></svg>\n'
-    ).encode())
+    icon = data_home / 'icons/hicolor/1024x1024/apps/switch-it.png'
+    replace_file(icon, files('switch_it_lib').joinpath('assets/switch-it.png').read_bytes())
     desktop = data_home / 'applications/switch-it.desktop'
     replace_file(desktop, (
         '[Desktop Entry]\nType=Application\nName=Switch-it\n'
-        'Comment=Switch Codex and Claude accounts and view usage\n'
+        'Comment=Switch Codex, Claude and Antigravity accounts and view usage\n'
         f'Exec={desktop_exec(runner)}\nIcon=switch-it\nTerminal=false\n'
         'Categories=Development;Utility;\nStartupNotify=false\n'
     ).encode())
@@ -89,6 +85,8 @@ def windows_app(uv, archive, home):
     powershell = shutil.which('powershell.exe') or shutil.which('powershell')
     if not powershell:
         raise ValueError('Windows PowerShell is required to create the Start menu shortcut.')
+    icon = archive.parent / 'switch-it.ico'
+    replace_file(icon, files('switch_it_lib').joinpath('assets/switch-it.ico').read_bytes())
     command = '& ' + ' '.join("'" + arg.replace("'", "''") + "'" for arg in gui_command(uv, archive))
     search = provider_paths()
     if search:
@@ -101,8 +99,8 @@ def windows_app(uv, archive, home):
         "$link.TargetPath = $env:SWITCH_IT_LINK_TARGET; "
         "$link.Arguments = $env:SWITCH_IT_LINK_ARGS; "
         "$link.WorkingDirectory = $env:SWITCH_IT_LINK_WORKDIR; "
-        "$link.Description = 'Switch Codex and Claude accounts and view usage'; "
-        "$link.IconLocation = $env:SystemRoot + '\\System32\\shell32.dll,21'; "
+        "$link.Description = 'Switch Codex, Claude and Antigravity accounts and view usage'; "
+        "$link.IconLocation = $env:SWITCH_IT_LINK_ICON; "
         "$link.Save()"
     )
     with tempfile.TemporaryDirectory(prefix='.switch-it-', dir=destination.parent) as temporary:
@@ -110,7 +108,8 @@ def windows_app(uv, archive, home):
         result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-Command', script],
                                 env={**os.environ, 'SWITCH_IT_LINK_PATH': str(shortcut),
                                      'SWITCH_IT_LINK_TARGET': powershell, 'SWITCH_IT_LINK_ARGS': arguments,
-                                     'SWITCH_IT_LINK_WORKDIR': str(home)}, capture_output=True)
+                                     'SWITCH_IT_LINK_WORKDIR': str(home),
+                                     'SWITCH_IT_LINK_ICON': str(icon)}, capture_output=True)
         if result.returncode or not shortcut.is_file():
             raise ValueError('Could not create the Start menu shortcut. Check Windows PowerShell availability.')
         os.replace(shortcut, destination)

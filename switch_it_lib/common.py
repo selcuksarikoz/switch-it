@@ -16,7 +16,7 @@ from .ui import notice
 from .constants import (FILE_MODE, IS_WINDOWS, KEEP_PROCESSES_ENV,
                         NAME_MAX_LENGTH, NAME_PATTERN, PROCESS_COMMAND,
                         PROCESS_MATCHERS, PROCESS_POLL_INTERVAL, PROCESS_STATE_COMMAND,
-                        PROCESS_STOP_TIMEOUT, TASKKILL_COMMAND,
+                        PROCESS_STOP_TIMEOUT, PROVIDER_LABELS, TASKKILL_COMMAND,
                         TASKKILL_FORCE_FLAG, TASKKILL_PID_FLAG, ZOMBIE_STATE_MARKER)
 
 if IS_WINDOWS:
@@ -198,7 +198,8 @@ def close_provider_processes(provider):
     if not targets:
         return
     names = ", ".join(sorted({name for _, name in targets}))
-    notice(f"Closing {len(targets)} {provider.title()} process(es): {names}.", 'warning', flush=True)
+    notice(f"Closing {len(targets)} {PROVIDER_LABELS.get(provider, provider.title())} process(es): {names}.",
+           'warning', flush=True)
     if IS_WINDOWS:
         _close_windows(targets, provider)
     else:

@@ -26,6 +26,13 @@ def auth(user, token):
                        'refresh_token': 'fake', 'account_id': 'workspace'}}
 
 
+def agy_auth(address, token):
+    return {'token': {'access_token': token, 'token_type': 'Bearer',
+                      'refresh_token': 'fake-refresh', 'expiry': '2099-01-01T00:00:00Z',
+                      'expires_in': 3599},
+            'auth_method': 'consumer', 'id_token_email': address}
+
+
 class AccountTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -33,17 +40,26 @@ class AccountTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.home = self.root / 'codex-home'
         self.home.mkdir()
+        self.user_home = self.root / 'user-home'
+        self.user_home.mkdir()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'CODEX_'))}
+                    if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'CODEX_', 'AGY_', 'ANTIGRAVITY_'))}
         self.env.pop('NO_COLOR', None)
-        self.env.update(CODEX_HOME=str(self.home), XDG_DATA_HOME=str(self.root / 'data'),
+        self.env.update(CODEX_HOME=str(self.home), HOME=str(self.user_home),
+                        XDG_DATA_HOME=str(self.root / 'data'),
+                        AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1',
                         SWITCH_IT_KEEP_PROCESSES='1',
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
         self.work = auth('work', 'work-token')
         (self.home / 'auth.json').write_text(json.dumps(self.work))
         self.claude_store = self.root / 'data/switch-it/claude'
+        self.agy_store = self.root / 'data/switch-it/agy'
+        self.agy_token = self.user_home / '.gemini/antigravity-cli/antigravity-oauth-token'
+        self.agy_token.parent.mkdir(parents=True)
+        self.agy_work = agy_auth('work@example.test', 'work-token')
+        self.agy_token.write_text(json.dumps(self.agy_work))
         self.fake('codex', '''import json, os, pathlib, sys
 p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
 if 'login' in sys.argv:
@@ -64,6 +80,35 @@ elif sys.argv[1:3] == ['auth', 'status']:
     print(a.read_text() if a.exists() else '{"loggedIn": false}')
 else:
     (p / 'launched').write_text(str(p))
+''')
+        self.fake('agy', '''import json, os, pathlib, sys
+home = pathlib.Path(os.environ['HOME'])
+p = home / '.gemini/antigravity-cli/antigravity-oauth-token'
+args = sys.argv[1:]
+if args[:1] == ['login']:
+    if '--status' in args:
+        if p.exists():
+            print('Signed in as test@example.test (Google OAuth).')
+            sys.exit(0)
+        sys.exit(1)
+    if os.environ.get('TEST_AGY_ARGS_FILE'):
+        pathlib.Path(os.environ['TEST_AGY_ARGS_FILE']).write_text(' '.join(args))
+    if os.environ.get('TEST_FAIL'): sys.exit(1)
+    email = os.environ.get('TEST_AGY_EMAIL', 'personal@example.test')
+    token = os.environ.get('TEST_AGY_TOKEN', 'personal-token')
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({'token': {'access_token': token, 'token_type': 'Bearer',
+        'refresh_token': 'fake-refresh', 'expiry': '2099-01-01T00:00:00Z',
+        'expires_in': 3599}, 'auth_method': 'consumer', 'id_token_email': email}))
+elif args[:1] == ['logout']:
+    p.unlink(missing_ok=True)
+else:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        d = json.loads(p.read_text())
+        d['token']['access_token'] = 'refreshed'
+        p.write_text(json.dumps(d))
+    (p.parent / 'launched').write_text(json.dumps(args))
 ''')
 
     def fake(self, name, body):
@@ -102,12 +147,16 @@ else:
     def test_status_json_reads_accounts_without_exposing_credentials(self):
         self.run_cli('codex', 'save', 'work')
         self.run_cli('claude', 'add', 'personal')
+        self.run_cli('agy', 'save', 'work')
         result = self.run_cli('status', '--json')
         data = json.loads(result.stdout)
         self.assertTrue(data['codex']['accounts'][0]['selected'])
         self.assertEqual(data['claude']['accounts'][0]['email'], 'personal@example.test')
+        self.assertEqual(data['agy']['accounts'][0]['email'], 'work@example.test')
+        self.assertTrue(data['agy']['accounts'][0]['selected'])
         self.assertNotIn('work-token', result.stdout)
         self.assertNotIn('refresh_token', result.stdout)
+        self.assertNotIn('fake-refresh', result.stdout)
 
     def test_codex_preserves_unregistered_login(self):
         self.run_cli('codex', 'add', 'personal')
@@ -288,20 +337,26 @@ p.write_text(%r)
 print("4243 1 /Users/ss/.codex/packages/app-server-daemon/bin/codex daemon")
 print("4244 1 /usr/bin/sleep 60")
 print("4245 1 /Applications/Claude.app/Contents/MacOS/Claude")
+print("4246 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity")
+print("4247 1 /Users/ss/.local/bin/agy server run")
 ''')
         probe = ('import sys; sys.path.insert(0, %r); '
                  'from switch_it_lib.common import provider_processes; '
-                 'codex, claude = provider_processes("codex")[0], provider_processes("claude")[0]; '
-                 'print(codex); print(claude)' % str(SCRIPT.parent))
+                 'codex, claude, agy = (provider_processes("codex")[0], provider_processes("claude")[0], '
+                 'provider_processes("agy")[0]); '
+                 'print(codex); print(claude); print(agy)' % str(SCRIPT.parent))
         result = subprocess.run([sys.executable, '-c', probe], env=self.env, text=True,
                                 capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        codex_ids, claude_ids = result.stdout.splitlines()
+        codex_ids, claude_ids, agy_ids = result.stdout.splitlines()
         self.assertIn('4242', codex_ids)
         self.assertIn('4243', codex_ids)
         self.assertNotIn('4244', codex_ids)
         self.assertIn('4245', claude_ids)
         self.assertNotIn('4242', claude_ids)
+        self.assertIn('4246', agy_ids)
+        self.assertIn('4247', agy_ids)
+        self.assertNotIn('4242', agy_ids)
 
         self.fake('codex', 'import time\ntime.sleep(30)\n')
         process = subprocess.Popen([str(self.bin / 'codex')])
@@ -405,13 +460,117 @@ p.write_text(%r)
     def test_combined_list_uses_matching_columns(self):
         self.run_cli('codex', 'save', 'work')
         self.run_cli('claude', 'add', 'personal')
+        self.run_cli('agy', 'save', 'work')
         output = self.run_cli('list').stdout
         self.assertIn('Codex', output)
         self.assertIn('Claude', output)
-        self.assertEqual(output.count('PROFILE'), 2)
-        self.assertEqual(output.count('EMAIL'), 2)
-        self.assertEqual(output.count('STATUS'), 2)
+        self.assertIn('Antigravity', output)
+        self.assertEqual(output.count('PROFILE'), 3)
+        self.assertEqual(output.count('EMAIL'), 3)
+        self.assertEqual(output.count('STATUS'), 3)
         self.assertNotIn('\033[', output)
+
+    def test_agy_isolated_add_switch_refresh_and_no_start(self):
+        self.run_cli('agy', 'save', 'work')
+        self.run_cli('agy', 'add', 'personal')
+        self.assertEqual(json.loads(self.agy_token.read_text()), agy_auth('work@example.test', 'work-token'))
+        self.run_cli('agy', 'use', 'personal')
+        launched = self.agy_token.parent / 'launched'
+        self.assertTrue(launched.exists())
+        saved = json.loads((self.agy_store / 'personal.json').read_text())
+        self.assertEqual(saved['token']['access_token'], 'refreshed')
+        self.assertEqual(saved['id_token_email'], 'personal@example.test')
+        launched.unlink()
+        self.run_cli('agy', 'use', 'work', '--no-start')
+        self.assertFalse(launched.exists())
+        self.assertEqual(json.loads(self.agy_token.read_text())['id_token_email'], 'work@example.test')
+        listed = self.run_cli('agy', 'list').stdout
+        self.assertRegex(listed, r'work +work@example.test +\* Selected')
+        self.assertEqual(self.agy_token.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.agy_store.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.agy_store / 'work.json').stat().st_mode & 0o777, 0o600)
+
+    def test_agy_login_updates_saved_profile_without_touching_current(self):
+        self.run_cli('agy', 'save', 'work')
+        self.run_cli('agy', 'add', 'personal')
+        self.run_cli('agy', 'use', 'personal', '--no-start')
+        self.run_cli('agy', 'login', 'work', extra={'TEST_AGY_EMAIL': 'work@example.test',
+                                                   'TEST_AGY_TOKEN': 'rotated-token'})
+        saved = json.loads((self.agy_store / 'work.json').read_text())
+        self.assertEqual(saved['token']['access_token'], 'rotated-token')
+        self.assertEqual(json.loads(self.agy_token.read_text())['id_token_email'], 'personal@example.test')
+        self.run_cli('agy', 'use', 'work', '--no-start')
+        self.assertEqual(json.loads(self.agy_token.read_text())['token']['access_token'], 'rotated-token')
+
+    def test_agy_failed_login_missing_profile_and_duplicates_leave_state_safe(self):
+        self.run_cli('agy', 'save', 'work')
+        self.run_cli('agy', 'add', 'failed', success=False, extra={'TEST_FAIL': '1'})
+        self.run_cli('agy', 'login', 'missing', success=False)
+        self.run_cli('agy', 'save', 'work', success=False)
+        self.run_cli('agy', 'save', '../escape', success=False)
+        duplicate = self.run_cli('agy', 'add', 'other', success=False,
+                                 extra={'TEST_AGY_EMAIL': 'work@example.test'})
+        self.assertIn("already saved as 'work'", duplicate.stderr)
+        self.assertEqual(json.loads(self.agy_token.read_text())['id_token_email'], 'work@example.test')
+        self.assertFalse((self.agy_store / 'failed.json').exists())
+        self.assertFalse((self.agy_store / 'other.json').exists())
+        self.assertFalse(list(self.agy_store.glob('login-*')))
+        self.run_cli('agy', 'login', 'work', success=False, extra={'TEST_FAIL': '1'})
+        self.assertEqual(json.loads((self.agy_store / 'work.json').read_text())['token']['access_token'],
+                         'work-token')
+
+    def test_agy_help_and_provider_menu(self):
+        self.assertIn('agy', self.run_cli('--help').stdout)
+        self.run_cli('agy', 'save', 'work')
+        self.run_cli('agy', 'add', 'personal')
+        self.run_cli('agy', 'use', 'work', '--no-start')
+        output = self.interactive([(b'Choose a provider', b'\x1b[B\x1b[B\r'),
+                                   (b'PROFILE', b'\r')])
+        self.assertIn(b'Antigravity', output)
+        self.assertEqual(json.loads(self.agy_token.read_text())['id_token_email'], 'personal@example.test')
+
+    def test_agy_no_browser_flag_and_missing_current_login(self):
+        args_file = self.root / 'login-args'
+        self.run_cli('agy', 'add', 'personal', '--no-browser',
+                     extra={'TEST_AGY_ARGS_FILE': str(args_file)})
+        self.assertEqual(args_file.read_text(), 'login --no-browser')
+        self.assertEqual(json.loads(self.agy_token.read_text()), self.agy_work)
+        self.agy_token.unlink()
+        result = self.run_cli('agy', 'save', 'work', success=False)
+        self.assertIn('No current Antigravity login', result.stderr)
+
+    def test_agy_preserves_unregistered_login(self):
+        self.run_cli('agy', 'add', 'personal')
+        self.run_cli('agy', 'use', 'personal', '--no-start')
+        self.assertEqual(self.read(self.agy_store / 'previous.json'), self.agy_work)
+        listed = self.run_cli('agy', 'list').stdout
+        self.assertIn('personal', listed)
+        self.assertNotIn('previous', listed)
+
+    def test_agy_restores_selected_login_after_external_change(self):
+        self.run_cli('agy', 'save', 'work')
+        self.run_cli('agy', 'add', 'personal')
+        selected = self.read(self.agy_store / 'personal.json')
+        stranger = agy_auth('stranger@example.test', 'stranger-token')
+        self.fake('agy', '''import json, os, pathlib
+p = pathlib.Path(os.environ['HOME']) / '.gemini/antigravity-cli/antigravity-oauth-token'
+p.write_text(%r)
+''' % json.dumps(stranger))
+        result = self.run_cli('agy', 'use', 'personal')
+        self.assertIn('another Antigravity session', result.stderr)
+        self.assertEqual(self.read(self.agy_store / 'previous.json'), stranger)
+        self.assertEqual(self.read(self.agy_token), selected)
+        listed = self.run_cli('agy', 'list').stdout
+        self.assertNotIn('previous', listed)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock semantics')
+    def test_agy_lock_blocks_another_session(self):
+        self.run_cli('agy', 'save', 'work')
+        with (self.agy_store / '.switch-it.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_cli('agy', 'use', 'work', '--no-start', success=False)
+        self.assertIn('Another switch_it agy session is running', result.stderr)
+        self.assertEqual(json.loads(self.agy_token.read_text()), self.agy_work)
 
     def interactive(self, steps):
         master, slave = pty.openpty()

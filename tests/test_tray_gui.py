@@ -23,6 +23,8 @@ class TrayGuiTests(unittest.TestCase):
                       "usage": {"buckets": [], "error": "Fake quota for UI test"}},
             "claude": {"accounts": [], "error": None,
                        "usage": {"buckets": [], "error": "Unavailable"}},
+            "agy": {"accounts": [], "current": None, "error": None,
+                    "usage": {"buckets": [], "error": "Unavailable"}},
             "updated_at": "2026-01-01T12:34:56+00:00",
         }
         switched = copy.deepcopy(data)
@@ -49,3 +51,7 @@ class TrayGuiTests(unittest.TestCase):
             self.assertEqual(app.message, "Selected Codex: personal")
             self.assertTrue(app.data["codex"]["accounts"][1]["selected"])
             self.assertFalse(app.worker.is_alive())
+            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+            self.assertEqual(NSApplication.sharedApplication().activationPolicy(),
+                             NSApplicationActivationPolicyAccessory)
+            self.assertTrue(app.icon._icon_image.isTemplate())

@@ -15,7 +15,7 @@ from .constants import (
     KEY_ALIASES, KEY_BACKSPACE, KEY_CANCEL, KEY_CTRL_C, KEY_CTRL_D, KEY_DOWN,
     KEY_ENTER, KEY_ESCAPE_CHARACTER, KEY_POLL_INTERVAL, KEY_UP, MAX_TABLE_WIDTH,
     MENU_HINT, NAME_COLUMN_WIDTH, NO_COLOR_ENV, NUMBER_BUFFER_LENGTH,
-    NUMBER_HINT, POSIX_SEQUENCE_MARKERS, TABLE_BORDER_RESERVE, TERM_ENV,
+    NUMBER_HINT, POSIX_SEQUENCE_MARKERS, PROVIDER_LABELS, TABLE_BORDER_RESERVE, TERM_ENV,
     WINDOWS_EXTENDED_PREFIXES,
 )
 
@@ -231,8 +231,8 @@ def choose_provider(providers):
         lines = ['', '  ' + color('switch_it', COLORS['title']),
                  '  ' + color('Choose a provider', COLORS['muted']), '']
         for i, name in enumerate(providers):
-            text = f"  {'›' if focus == i else ' '} {i + 1}. {name.title()}"
-            lines.append(color(text, COLORS[name] if focus == i else COLORS['muted']))
+            text = f"  {'›' if focus == i else ' '} {i + 1}. {PROVIDER_LABELS.get(name, name.title())}"
+            lines.append(color(text, COLORS.get(name, COLORS['muted']) if focus == i else COLORS['muted']))
         return '\n'.join(lines) + '\n'
     return keyboard_menu(providers, render)
 

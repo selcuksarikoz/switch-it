@@ -100,7 +100,7 @@ class InstallerTests(unittest.TestCase):
         desktop = result['app'].read_text()
         self.assertIn('Terminal=false', desktop)
         self.assertIn('Exec="', desktop)
-        self.assertTrue((self.data / 'icons/hicolor/scalable/apps/switch-it.svg').exists())
+        self.assertTrue((self.data / 'icons/hicolor/1024x1024/apps/switch-it.png').exists())
         record = self.root / 'arguments'
         subprocess.run([str(self.data / 'switch-it/bin/switch-it-tray')],
                        env={**os.environ, 'SWITCH_IT_TEST_RECORD': str(record)}, check=True)

@@ -1,15 +1,15 @@
 # switch-it
 
-**Pick an account. Open Codex or Claude Code with that account.**
+**Pick an account. Open Codex, Claude Code or Antigravity with that account.**
 
 Use this when you have a work account and a personal account and do not want to sign out and sign in every time.
 
 ```sh
-switch_it              # Choose Codex or Claude, then choose an account
+switch_it              # Choose Codex, Claude or Antigravity, then choose an account
 switch_it list         # See all accounts you have added
 ```
 
-This is a local tool for **macOS, Linux and Windows**, with an optional system tray / macOS menu bar app. It does not switch accounts in provider desktop apps or browser tabs. It is not an official OpenAI or Anthropic tool.
+This is a local tool for **macOS, Linux and Windows**, with an optional system tray / macOS menu bar app. It does not switch accounts in provider desktop apps or browser tabs. Antigravity CLI credentials may be shared with other Antigravity clients on the same machine. It is not an official OpenAI, Anthropic or Google tool.
 
 ## 1. What you need
 
@@ -18,6 +18,7 @@ Install these first:
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), which runs the Python code.
 - [Codex CLI](https://developers.openai.com/codex/cli/) if you want to switch Codex accounts.
 - [Claude Code](https://code.claude.com/docs/en/setup) if you want to switch Claude accounts.
+- Antigravity CLI (`agy`) if you want to switch Antigravity accounts.
 
 You only need the CLI you plan to use. Python 3.11 or newer is required; `uv` can download it for you. The terminal commands have no third-party Python dependencies. Tray mode downloads its optional GUI dependencies through `uv` on first launch.
 
@@ -166,6 +167,43 @@ That means:
 - Running plain `claude` still uses your usual Claude configuration. Use `switch_it claude` to open one of these saved accounts.
 - This supports **claude.ai subscription accounts**, including Pro, Max, Teams and Enterprise. Claude Console/API-key and cloud-provider accounts are not supported by this account picker.
 
+## 6. Add your Antigravity accounts
+
+Suppose Antigravity is currently signed in to your work account.
+
+**First, save that login:**
+
+```sh
+switch_it agy save work
+```
+
+**Next, add your personal account:**
+
+```sh
+switch_it agy add personal
+```
+
+This runs `agy login` in a temporary folder with its own credential file, so it does **not** overwrite your current Antigravity login. Add `--no-browser` to print the sign-in URL instead of opening a browser. Sign in with your **personal** account in the browser.
+
+To re-authenticate an existing profile, use `switch_it agy login NAME`.
+
+**Now choose an account and start Antigravity:**
+
+```sh
+switch_it agy
+```
+
+Or start one directly:
+
+```sh
+switch_it agy use personal
+switch_it agy use personal --no-start   # Switch without launching agy
+```
+
+On macOS, Antigravity normally keeps its token in Keychain (service `gemini`, account `antigravity`). `switch_it agy` reads and updates that same Keychain item so both `switch_it agy` and ordinary `agy` use the selected account. If no Keychain item exists, it falls back to the token file when present. On Linux and Windows, and on macOS when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` is set, it uses the file `~/.gemini/antigravity-cli/antigravity-oauth-token` instead. Set that variable when launching `switch_it` to opt into file storage on macOS. Saved profiles are snapshots of this credential; settings and conversation history are shared.
+
+Because Antigravity can share authentication across its app, mobile and IDE clients, switching the CLI login may also change the account used by other Antigravity clients on the same machine. Close other Antigravity clients before switching.
+
 ## Everyday commands
 
 ### System tray / macOS menu bar
@@ -176,16 +214,22 @@ switch_it tray
 uv run switch_it.py tray
 ```
 
-The app stays in the system tray (Windows/Linux) or menu bar (macOS). Click its green switch icon (right-click on Windows) to see:
+The app stays in the system tray (Windows/Linux) or menu bar (macOS). On macOS it stays out of the Dock and Cmd-Tab, whether opened from Finder or the CLI. The app has a mint-and-white switch icon; its menu bar symbol adapts to light and dark mode. Click the switch icon (right-click on Windows) to see:
 
-- Saved Codex and Claude profiles, email addresses and the selected profile.
+- Saved Codex, Claude and Antigravity profiles, email addresses and the selected profile.
 - Account switching without opening a terminal CLI.
 - Active Codex quota windows, percent remaining, reset times in your local timezone, and plan / credit balance when returned by Codex.
+- Selected Claude profile's session and weekly quota, reset times, and model-specific windows when available.
+- Antigravity's model-group quotas, read through its official `agy usage --json` command (CLI v1.5.22 or later).
 - A manual refresh action and the last refresh time. Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds).
 
-Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Adding accounts and logging in still happen through the CLI.
+Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Antigravity selection changes its CLI credential store like `switch_it agy use`. Adding accounts and logging in still happen through the CLI.
 
-Quota is fetched **only for the active Codex login**, through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). It does not start a conversation or model turn. Usage failure, expired logins, API-key logins and missing quota windows are displayed as unavailable rather than an estimated balance. Claude's CLI does not expose remaining quota through this integration, so the menu says so. The tray does not read Claude credentials or Keychain entries. A failed refresh clears old quota values so they cannot appear current or belong to a newly selected account.
+Codex quota comes from the active login through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). Claude quota comes from the selected profile through `https://api.anthropic.com/api/oauth/usage`, an internal endpoint that can change. This reads that profile's Claude-managed OAuth credential (its directory-specific Keychain item on macOS, or `.credentials.json` in the profile directory). It never falls back to another profile or the default Claude login, prints credentials, or refreshes/writes Claude tokens. macOS may ask for Keychain access. If the login expires, open that profile with `switch_it claude use NAME` to renew it, or run `switch_it claude login NAME`.
+
+Antigravity quota comes from the official [`agy usage --json` command](https://antigravity.google/docs/cli/commands/usage/), without print mode or a model prompt. Each model group's `remaining_fraction` is multiplied by 100, preserving its weekly/five-hour windows and exact reset timestamps. No plan tier or percentage is guessed when the CLI omits it. The CLI handles authentication and token renewal itself.
+
+Quota requests do not start conversations or model turns. Claude results are cached in memory for up to five minutes per profile and login; a rate-limit response pauses requests for at least five minutes and honors longer `Retry-After` values. Failed requests, expired logins, API-key logins and missing windows show an unavailable message. A failed refresh clears old quota values, and switching profiles discards any outgoing profile's in-flight result. All quota readers are project code using Python's standard library and provider CLIs; no third-party quota package is included.
 
 To install a desktop launcher directly, use `./install.sh app` (Windows: `.\install.ps1 app`). On macOS you can also build a standalone app manually without installing it:
 
@@ -202,7 +246,7 @@ You can inspect the same data without a GUI or optional dependencies:
 
 ```sh
 switch_it status                 # Local account metadata only
-switch_it status --usage         # Also fetch active Codex limits
+switch_it status --usage         # Fetch Codex, selected Claude and Antigravity limits
 switch_it status --usage --json  # Public metadata; never tokens or API keys
 ```
 
@@ -211,23 +255,29 @@ switch_it status --usage --json  # Public metadata; never tokens or API keys
 | Command | What it does |
 | --- | --- |
 | `switch_it` | Choose the tool, choose the account, start the CLI |
-| `switch_it list` | List saved accounts for both tools |
+| `switch_it list` | List saved accounts for all tools |
 | `switch_it codex list` | List saved Codex accounts |
 | `switch_it claude list` | List saved Claude accounts |
+| `switch_it agy list` | List saved Antigravity accounts |
 | `switch_it codex save NAME` | Save the current Codex login |
+| `switch_it agy save NAME` | Save the current Antigravity login |
 | `switch_it codex add NAME` | Sign in to another Codex account and save it |
 | `switch_it claude add NAME` | Create a separate Claude profile and sign in |
+| `switch_it agy add NAME` | Sign in to another Antigravity account and save it |
 | `switch_it codex use NAME` | Activate that Codex account and start Codex |
 | `switch_it claude use NAME` | Start Claude using that account's configuration |
+| `switch_it agy use NAME` | Activate that Antigravity account and start `agy` |
 | `switch_it claude use NAME --no-start` | Remember that Claude profile without launching it |
 | `switch_it codex use NAME --no-start` | Change the active Codex login without starting the CLI |
+| `switch_it agy use NAME --no-start` | Change the active Antigravity login without starting `agy` |
 | `switch_it claude login NAME` | Retry or renew a login in an existing Claude profile |
+| `switch_it agy login NAME` | Re-authenticate an existing Antigravity profile |
 
 Names can contain letters, numbers, hyphens and underscores, up to 64 characters. Use Up/Down (or j/k) to move, Enter to select, and Esc or q to cancel. With no arguments, the provider menu shows installed CLIs and providers with saved accounts.
 
 `switch_it codex list` is read-only: it works even while another switch is running. Other Codex switching commands refuse to start until the running switch has finished.
 
-All CLI commands share one color scheme, including help, status, account tables, login/switch messages and errors: Codex headings are cyan, Claude headings magenta, selected accounts and successes green, warnings yellow, errors red, and secondary details dimmed. Usage bars show percent **remaining**: green above 25%, yellow at 11–25%, red at 10% or less. Color is disabled independently for redirected stdout/stderr, when `NO_COLOR` is set (even to an empty value), or in a `TERM=dumb` terminal. `status --json` always emits plain JSON. On narrow terminals, both providers use the same compact account layout.
+All CLI commands share one color scheme, including help, status, account tables, login/switch messages and errors: Codex headings are cyan, Claude headings magenta, Antigravity headings blue, selected accounts and successes green, warnings yellow, errors red, and secondary details dimmed. Usage bars show percent **remaining**: green above 25%, yellow at 11–25%, red at 10% or less. Color is disabled independently for redirected stdout/stderr, when `NO_COLOR` is set (even to an empty value), or in a `TERM=dumb` terminal. `status --json` always emits plain JSON. On narrow terminals, all providers use the same compact account layout.
 
 ### What does `* Selected` mean?
 
@@ -235,13 +285,17 @@ For **Codex**, it marks a saved account matching the current local `auth.json`. 
 
 For **Claude**, it marks the profile you last selected with `switch_it`, including selection from the tray. It does not mean that ordinary `claude` or a desktop app uses that profile. The list shows the email recorded at the last login or selection; selecting checks Claude's auth status again.
 
+For **Antigravity**, it marks a saved account matching the current local CLI credential (the Keychain item on macOS, or the token file). It is not an online validity check.
+
 ## How accounts are kept separate
 
 Codex normally has one active login file. This tool saves a copy for each account. Before switching, it saves the latest version of the outgoing login, including refreshed tokens. If that account has no saved name, it is preserved internally as `previous` (or `previous-2`, etc.). These internal snapshots are hidden from the account list, are never created for an account that already has a saved name, and duplicates of named accounts are removed on the next switch or save. After the launched CLI exits, its updated login is saved again.
 
 Claude uses a separate `CLAUDE_CONFIG_DIR` for each account. Those directories stay at the same paths because Claude's macOS Keychain entries are tied to them. Failed login folders are kept so you can retry with `switch_it claude login NAME`.
 
-Neither provider discovers old logins or accounts in your browser. Only named accounts you explicitly add or save appear in the list.
+Antigravity normally has one active CLI credential. This tool saves a snapshot for each account, like Codex. Before switching, it saves the latest version of the outgoing login (including refreshed tokens), preserves an unnamed login internally as `previous`, and warns if another Antigravity session replaces the login while a launched CLI is running. `switch_it agy add` and `switch_it agy login` run `agy login` in an isolated temporary home with file token storage, then copy only the resulting credential JSON into a profile snapshot.
+
+No provider discovers old logins or accounts in your browser. Only named accounts you explicitly add or save appear in the list.
 
 ### Other open provider processes
 
@@ -256,16 +310,18 @@ Account data stays **outside this Git repository**:
 | Codex saved logins | `~/.codex/switch-codex/NAME.json` | `%USERPROFILE%\.codex\switch-codex\NAME.json` |
 | Codex active login | `~/.codex/auth.json` | `%USERPROFILE%\.codex\auth.json` |
 | Claude profile folders | `~/.local/share/switch-it/claude/NAME/` | `%LOCALAPPDATA%\switch-it\claude\NAME\` |
+| Antigravity saved logins | `~/.local/share/switch-it/agy/NAME.json` | `%LOCALAPPDATA%\switch-it\agy\NAME.json` |
+| Antigravity active login | macOS Keychain (`gemini` / `antigravity`) or `~/.gemini/antigravity-cli/antigravity-oauth-token` | `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` |
 
-The old `switch-codex` storage name is intentionally kept so existing Codex profiles continue to work. `CODEX_HOME` changes the Codex base folder. `XDG_DATA_HOME` changes the Claude storage base folder; on Windows, without `XDG_DATA_HOME`, that base is `%LOCALAPPDATA%`.
+The old `switch-codex` storage name is intentionally kept so existing Codex profiles continue to work. `CODEX_HOME` changes the Codex base folder. `XDG_DATA_HOME` changes the Claude and Antigravity storage base folder; on Windows, without `XDG_DATA_HOME`, that base is `%LOCALAPPDATA%`. Set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` to use the Antigravity token file instead of macOS Keychain.
 
-Codex snapshots contain plaintext credentials. Their files are created with permission `600` and the profile directory with `700`. Treat them like passwords; never commit or share them. Claude manages its own credential storage, including Keychain on macOS. The tool does not print tokens.
+Codex and Antigravity snapshots contain plaintext credentials. Their files are created with permission `600` and the profile directory with `700`. Treat them like passwords; never commit or share them. Claude manages its own credential storage, including Keychain on macOS. The tool does not print tokens.
 
 ## Common problems
 
 **“Profile already exists”**
 
-`add` and `save` reject a name that is already in use instead of silently overwriting an account. Codex also rejects a login that is already saved under another name: sign in to the other account in the browser. For Claude, use `switch_it claude login NAME` to sign in again to an existing profile. For Codex, add a new profile name when you need a fresh login.
+`add` and `save` reject a name that is already in use instead of silently overwriting an account. Codex and Antigravity also reject a login that is already saved under another name: sign in to the other account in the browser. For Claude, use `switch_it claude login NAME` to sign in again to an existing profile. For Antigravity, use `switch_it agy login NAME` to re-authenticate an existing profile, or add a new profile name when you need a fresh login. For Codex, add a new profile name when you need a fresh login.
 
 **The browser keeps choosing the wrong account**
 
@@ -287,6 +343,14 @@ Before switching, `switch_it` closes other Codex CLI, daemon, and desktop-app pr
 
 Claude's CLI, daemon, and desktop-app processes are closed before switching for the same reason. Ancestors of `switch_it` are never closed. Set `SWITCH_IT_KEEP_PROCESSES=1` to leave them running and close other Claude sessions yourself first.
 
+**Antigravity login or Keychain problems**
+
+On macOS, `switch_it agy save` and `switch_it agy use` read or update the Keychain item `gemini` / `antigravity` using the system `security` command. If macOS blocks Keychain access, unlock your login keychain and retry. To avoid Keychain entirely on macOS, run `switch_it agy` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` set; it will use the token file under `~/.gemini/antigravity-cli/` and launch `agy` with that variable too. `switch_it agy add` and `login` always run their sign-in in an isolated temporary home with file storage, so they do not overwrite your current login if they fail.
+
+**Another Antigravity session is open**
+
+`switch_it` closes other `agy` CLI, shared server and Antigravity desktop-app processes before switching so an old in-memory token cannot be written back. Ancestors of `switch_it` are never closed. Set `SWITCH_IT_KEEP_PROCESSES=1` to opt out and close them yourself. If another session changes the login while a launched `agy` is running, `switch_it` preserves that login as `previous`, restores your selected account and prints a warning.
+
 **Claude reports authentication environment variables**
 
 An API key, OAuth token, or cloud-provider setting in your shell can override a selected login. The tool names the conflicting variables and stops. Use a shell without those overrides for subscription accounts. It does not print their values or remove them for you. Project-level and managed Claude settings still apply.
@@ -306,17 +370,23 @@ switch_it_lib/
   cli.py                  # Command routing and provider menu
   codex.py                # Codex login snapshots and switching
   claude.py               # Isolated Claude profiles and launching
+  agy.py                  # Antigravity login snapshots, Keychain and switching
   common.py               # Name validation and atomic JSON writes
   ui.py                   # Shared tables, colors and arrow-key menus
   tray.py                 # Optional system tray app and dependency bootstrap
   desktop.py              # Public account snapshots and status command
   usage.py                # Codex app-server quota reader
+  claude_usage.py         # Profile-scoped Claude quota reader and request cache
+  agy_usage.py            # Official agy usage JSON adapter
+  assets/                 # App icons (PNG, ICNS, ICO) and macOS template symbol
   bundle.py               # Self-contained macOS .app builder
   installer.py            # OS detection, CLI and desktop launcher installation
   __init__.py
 tests/
   test_switch_it.py       # Tests with fake CLIs and temporary account data
   test_tray.py            # Account snapshots, quota protocol, app packaging
+  test_claude_usage.py    # Claude quota, profile isolation, redaction and backoff
+  test_agy_usage.py       # Real CLI response schema, fractions and error handling
   test_tray_gui.py        # Opt-in native macOS menu smoke test, with fake accounts
   test_installer.py       # Install modes, updates, rollback and platform launchers
 ```
@@ -328,6 +398,8 @@ uv run --python '>=3.11' python -m unittest discover -s tests -v
 ```
 
 Tests do not log in to real accounts or modify your real credentials. The suite uses POSIX shebang fake CLIs and PTY-based menu tests; on Windows those PTY and lock tests are skipped, so the automated suite is mainly intended for macOS/Linux.
+
+For an explicit live check against your current logins, run `uv run --no-project python tools/verify_usage.py`. This compares source percentages and reset timestamps with the same snapshot used by the app and saves a public report to `dist/usage-verification.json`. It emits no email addresses or credentials, sends no model prompts, and does not change accounts. Exit code 2 means at least one provider remains blocked or failed validation; it does not mark unavailable data as verified. Icons can be regenerated with `uv run --no-project --with pillow python tools/build_icons.py`.
 
 Optional macOS GUI smoke test (opens a tray icon for three seconds, selects a fake account and quits):
 

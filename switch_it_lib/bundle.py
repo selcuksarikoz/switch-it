@@ -12,7 +12,7 @@ import zipapp
 
 def provider_paths():
     paths = []
-    for tool in ('codex', 'claude'):
+    for tool in ('codex', 'claude', 'agy'):
         found = shutil.which(tool)
         if found:
             paths.append(str(Path(found).parent))
@@ -55,6 +55,8 @@ def build_app(entrypoint, destination, uv, dependencies, *, replace=False):
             shutil.copytree(entrypoint.parent / "switch_it_lib", source / "switch_it_lib",
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             zipapp.create_archive(source, archive, compressed=True)
+        with zipfile.ZipFile(archive) as built:
+            (resources / 'switch-it.icns').write_bytes(built.read('switch_it_lib/assets/switch-it.icns'))
         # Finder does not inherit the user's interactive shell PATH.
         search = [*provider_paths(), str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
         command = [uv, "run", "--no-project", "--python", ">=3.11"]
@@ -72,6 +74,7 @@ def build_app(entrypoint, destination, uv, dependencies, *, replace=False):
                 "CFBundleIdentifier": "local.switch-it.tray", "CFBundleExecutable": "switch-it",
                 "CFBundlePackageType": "APPL", "CFBundleVersion": "1",
                 "CFBundleShortVersionString": "1.0", "LSUIElement": True,
+                "CFBundleIconFile": "switch-it.icns",
                 "NSHighResolutionCapable": True,
             }, stream)
         backup = None

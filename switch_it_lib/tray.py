@@ -1,6 +1,7 @@
 """Small optional system tray app; CLI-only use has no GUI dependencies."""
 
 import importlib.util
+from importlib.resources import files
 import os
 from pathlib import Path
 import queue
@@ -9,11 +10,30 @@ import subprocess
 import sys
 import threading
 
-from . import claude, codex
+from . import agy, claude, codex
+from .constants import PROVIDER_LABELS
 from .desktop import quota_lines, snapshot
 from .ui import ArgumentParser, notice
 
 TRAY_DEPENDENCIES = ("pystray==0.19.5", "pillow>=10,<13")
+
+
+def _icon_class(pystray):
+    if sys.platform != 'darwin':
+        return pystray.Icon
+    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+    # The bundle launches Python through uv, so LSUIElement on the outer .app
+    # alone does not control Python's activation policy. Also covers CLI starts.
+    NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+    class MenuBarIcon(pystray.Icon):
+        def _assert_image(self):
+            super()._assert_image()
+            # pystray 0.19.5 exposes no template-image option. Mark its cached
+            # NSImage so macOS supplies the correct light/dark/selected color.
+            self._icon_image.setTemplate_(True)
+
+    return MenuBarIcon
 
 
 def _label(value):
@@ -22,6 +42,7 @@ def _label(value):
 
 class TrayApp:
     def __init__(self, pystray, image, interval):
+        icon_class = _icon_class(pystray)
         self.api = pystray
         self.interval = interval
         self.data = snapshot()
@@ -30,7 +51,7 @@ class TrayApp:
         self.commands = queue.Queue()
         self.stopping = threading.Event()
         self.worker = None
-        self.icon = pystray.Icon("switch-it", image, "switch-it", menu=self.menu())
+        self.icon = icon_class("switch-it", image, "switch-it", menu=self.menu())
 
     def on_ui(self, callback):
         # AppKit requires all menu mutations to run on the main thread.
@@ -73,11 +94,11 @@ class TrayApp:
             message = "Updated"
             try:
                 if provider:
-                    handler = codex.run if provider == "codex" else claude.run
+                    handler = {"codex": codex.run, "claude": claude.run, "agy": agy.run}[provider]
                     code = handler(["use", name, "--no-start"])
                     if code:
                         raise ValueError("Switch failed. Refresh and retry.")
-                    message = f"Selected {provider.title()}: {name}"
+                    message = f"Selected {PROVIDER_LABELS[provider]}: {name}"
                 data = snapshot(include_usage=True)
             except (ValueError, OSError) as error:
                 # Only our local, human-readable validation errors reach the UI.
@@ -88,10 +109,10 @@ class TrayApp:
     def menu(self):
         item, menu = self.api.MenuItem, self.api.Menu
         entries = [item("switch-it", None, enabled=False)]
-        for provider in ("codex", "claude"):
+        for provider in ("codex", "claude", "agy"):
             state = self.data[provider]
             entries.append(menu.SEPARATOR)
-            entries.append(item(provider.title(), None, enabled=False))
+            entries.append(item(PROVIDER_LABELS[provider], None, enabled=False))
             if state["error"]:
                 entries.append(item(state["error"], None, enabled=False))
             if not state["accounts"]:
@@ -106,7 +127,7 @@ class TrayApp:
                     checked=lambda menu_item, selected=row["selected"]: selected,
                     enabled=not self.busy,
                 ))
-            if provider == "codex" and state["current"] and not any(r["selected"] for r in state["accounts"]):
+            if provider in ("codex", "agy") and state["current"] and not any(r["selected"] for r in state["accounts"]):
                 entries.append(item(_label(f"Active (unsaved): {state['current']}"), None, enabled=False))
             if provider == "claude":
                 entries.append(item("✓ = last selected switch_it profile", None, enabled=False))
@@ -143,15 +164,10 @@ class TrayApp:
 
 
 def _image():
-    from PIL import Image, ImageDraw
-    image = Image.new("RGBA", (64, 64))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((2, 2, 62, 62), radius=16, fill="#176b60")
-    draw.line((16, 23, 47, 23), fill="white", width=5)
-    draw.line((39, 15, 47, 23, 39, 31), fill="white", width=5)
-    draw.line((48, 42, 17, 42), fill="white", width=5)
-    draw.line((25, 34, 17, 42, 25, 50), fill="white", width=5)
-    return image
+    from PIL import Image
+    name = 'switch-it-tray.png' if sys.platform == 'darwin' else 'switch-it.png'
+    with files('switch_it_lib').joinpath('assets', name).open('rb') as stream:
+        return Image.open(stream).convert('RGBA')
 
 
 def run(argv):

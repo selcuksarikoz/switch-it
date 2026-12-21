@@ -1,6 +1,7 @@
 """Shared terminal presentation and keyboard navigation for both providers."""
 
 from dataclasses import dataclass
+import argparse
 import os
 import shutil
 import sys
@@ -98,14 +99,42 @@ class _KeyReader:
         return KEY_ALIASES.get(first, first)
 
 
-def color(text, code):
-    enabled = (sys.stdout.isatty() and NO_COLOR_ENV not in os.environ
+def color(text, code, stream=None):
+    stream = sys.stdout if stream is None else stream
+    enabled = (stream.isatty() and NO_COLOR_ENV not in os.environ
                and os.environ.get(TERM_ENV) != DUMB_TERM)
     return f'{ANSI_PREFIX}{code}{ANSI_SUFFIX}{text}{ANSI_RESET}' if enabled else text
 
 
 def clean(value):
     return ''.join(c if c.isprintable() else ' ' for c in str(value))
+
+
+def notice(text, kind='info', *, file=None, flush=False):
+    stream = sys.stdout if file is None else file
+    text = '\n'.join(clean(line) for line in str(text).split('\n'))
+    print(color(text, COLORS[kind], stream), file=stream, flush=flush)
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    """Use the same palette for every provider's help and parse errors."""
+
+    def __init__(self, *args, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs.setdefault('color', False)
+        super().__init__(*args, **kwargs)
+
+    def _print_message(self, message, file=None):
+        if not message:
+            return
+        stream = sys.stderr if file is None else file
+        lines = []
+        for line in message.splitlines(keepends=True):
+            kind = ('error' if 'error:' in line else
+                    'title' if line.startswith('usage:') or line.rstrip().endswith(':') else
+                    'accent' if line.lstrip().startswith('-') else 'plain')
+            lines.append(color(line.rstrip('\n'), COLORS[kind], stream) + ('\n' if line.endswith('\n') else ''))
+        stream.write(''.join(lines))
 
 
 def cell(value, width):
@@ -118,7 +147,7 @@ def account_table(provider, accounts, note, focus=None):
     compact = width < COMPACT_WIDTH
     name_width = NAME_COLUMN_WIDTH
     email_width = max(EMAIL_MIN_WIDTH, width - EMAIL_COLUMN_RESERVE)
-    lines = ['', '  ' + color(provider, COLORS['title']) +
+    lines = ['', '  ' + color(provider, COLORS.get(provider.lower(), COLORS['title'])) +
              color(f'  /  {len(accounts)} accounts', COLORS['muted']), '']
     if accounts:
         if not compact:
@@ -133,17 +162,23 @@ def account_table(provider, accounts, note, focus=None):
             if compact:
                 row = f'{pointer} {i + 1}. {account.name}  {status}'
                 lines.append('  ' + color(clean(row), row_color))
-                lines.append('     ' + cell(account.email, max(
-                    COMPACT_EMAIL_MIN_WIDTH, width - COMPACT_EMAIL_RESERVE)).rstrip())
+                lines.append('     ' + color(cell(account.email, max(
+                    COMPACT_EMAIL_MIN_WIDTH, width - COMPACT_EMAIL_RESERVE)).rstrip(), COLORS['muted']))
             else:
                 row = (f'{pointer} {i + 1:<2} ' + cell(account.name, name_width) +
                        '  ' + cell(account.email, email_width) + '  ' + status)
-                lines.append(' ' + color(row, row_color))
+                if account.selected or i == focus:
+                    lines.append(' ' + color(row, row_color))
+                else:
+                    lines.append(' ' + f'{pointer} {i + 1:<2} ' +
+                                 color(cell(account.name, name_width), COLORS['focus']) +
+                                 '  ' + cell(account.email, email_width) + '  ' +
+                                 color(status, COLORS['muted']))
         lines += ['', '  ' + color(note, COLORS['muted'])]
         if focus is not None and accounts[focus].detail:
             lines.append('  ' + color(clean(accounts[focus].detail), COLORS['muted']))
     else:
-        lines += ['  No saved accounts yet.',
+        lines += ['  ' + color('No saved accounts yet.', COLORS['warning']),
                   '  ' + color(f'Add one: switch_it {provider.lower()} add NAME', COLORS['accent'])]
     return '\n'.join(lines) + '\n'
 
@@ -162,9 +197,9 @@ def keyboard_menu(items, render):
     number = ''
     with _KeyReader() as reader:
         while True:
-            view = render(index) + '\n' + MENU_HINT
+            view = render(index) + '\n' + color(MENU_HINT, COLORS['muted'])
             if number:
-                view += NUMBER_HINT + number
+                view += color(NUMBER_HINT + number, COLORS['accent'])
             sys.stdout.write(CLEAR_SCREEN + view.replace('\n', '\r\n'))
             sys.stdout.flush()
             key = reader.read_key()
@@ -193,10 +228,11 @@ def keyboard_menu(items, render):
 
 def choose_provider(providers):
     def render(focus):
-        lines = ['', '  ' + color('switch_it', COLORS['title']), '  Choose a provider', '']
+        lines = ['', '  ' + color('switch_it', COLORS['title']),
+                 '  ' + color('Choose a provider', COLORS['muted']), '']
         for i, name in enumerate(providers):
             text = f"  {'›' if focus == i else ' '} {i + 1}. {name.title()}"
-            lines.append(color(text, COLORS['title'] if focus == i else COLORS['plain']))
+            lines.append(color(text, COLORS[name] if focus == i else COLORS['muted']))
         return '\n'.join(lines) + '\n'
     return keyboard_menu(providers, render)
 

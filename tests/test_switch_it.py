@@ -93,6 +93,22 @@ else:
         self.assertEqual((self.home / 'auth.json').stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.home / 'switch-codex').stat().st_mode & 0o777, 0o700)
 
+    def test_claude_select_without_starting_cli(self):
+        self.run_cli('claude', 'add', 'work')
+        self.run_cli('claude', 'use', 'work', '--no-start')
+        self.assertEqual(self.read(self.claude_store / 'selected.json'), {'name': 'work'})
+        self.assertFalse((self.claude_store / 'work/launched').exists())
+
+    def test_status_json_reads_accounts_without_exposing_credentials(self):
+        self.run_cli('codex', 'save', 'work')
+        self.run_cli('claude', 'add', 'personal')
+        result = self.run_cli('status', '--json')
+        data = json.loads(result.stdout)
+        self.assertTrue(data['codex']['accounts'][0]['selected'])
+        self.assertEqual(data['claude']['accounts'][0]['email'], 'personal@example.test')
+        self.assertNotIn('work-token', result.stdout)
+        self.assertNotIn('refresh_token', result.stdout)
+
     def test_codex_preserves_unregistered_login(self):
         self.run_cli('codex', 'add', 'personal')
         self.run_cli('codex', 'use', 'personal', '--no-start')

@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from .ui import notice
+
 from .constants import (FILE_MODE, IS_WINDOWS, KEEP_PROCESSES_ENV,
                         NAME_MAX_LENGTH, NAME_PATTERN, PROCESS_COMMAND,
                         PROCESS_MATCHERS, PROCESS_POLL_INTERVAL, PROCESS_STATE_COMMAND,
@@ -153,7 +155,7 @@ def _close_posix(targets, provider):
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        print(f"Warning: force-closed {provider} process {pid}.", file=sys.stderr)
+        notice(f"Warning: force-closed {provider} process {pid}.", 'warning', file=sys.stderr)
 
 
 def _close_windows(targets, provider):
@@ -167,7 +169,7 @@ def _close_windows(targets, provider):
         except OSError:
             result = None
         if result is None or result.returncode:
-            print(f"Warning: could not close {provider} process {pid}.", file=sys.stderr)
+            notice(f"Warning: could not close {provider} process {pid}.", 'warning', file=sys.stderr)
     remaining = [pid for pid, _ in targets]
     deadline = time.monotonic() + PROCESS_STOP_TIMEOUT
     while remaining and time.monotonic() < deadline:
@@ -175,7 +177,7 @@ def _close_windows(targets, provider):
         if remaining:
             time.sleep(PROCESS_POLL_INTERVAL)
     for pid in remaining:
-        print(f"Warning: force-closed {provider} process {pid}.", file=sys.stderr)
+        notice(f"Warning: force-closed {provider} process {pid}.", 'warning', file=sys.stderr)
 
 
 def close_provider_processes(provider):
@@ -196,7 +198,7 @@ def close_provider_processes(provider):
     if not targets:
         return
     names = ", ".join(sorted({name for _, name in targets}))
-    print(f"Closing {len(targets)} {provider.title()} process(es): {names}.", flush=True)
+    notice(f"Closing {len(targets)} {provider.title()} process(es): {names}.", 'warning', flush=True)
     if IS_WINDOWS:
         _close_windows(targets, provider)
     else:

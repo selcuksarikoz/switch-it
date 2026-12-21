@@ -8,14 +8,15 @@
 import sys
 
 from switch_it_lib.cli import main
+from switch_it_lib.ui import notice
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except (ValueError, OSError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        notice(f"Error: {error}", 'error', file=sys.stderr)
         sys.exit(1)
     except (KeyboardInterrupt, EOFError):
-        print("\nCancelled.", file=sys.stderr)
+        notice("\nCancelled.", 'warning', file=sys.stderr)
         sys.exit(130)

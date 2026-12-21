@@ -9,7 +9,7 @@ switch_it              # Choose Codex or Claude, then choose an account
 switch_it list         # See all accounts you have added
 ```
 
-This is a local terminal tool for **macOS, Linux and Windows**. It does not switch accounts in desktop apps or browser tabs. It is not an official OpenAI or Anthropic tool.
+This is a local tool for **macOS, Linux and Windows**, with an optional system tray / macOS menu bar app. It does not switch accounts in provider desktop apps or browser tabs. It is not an official OpenAI or Anthropic tool.
 
 ## 1. What you need
 
@@ -19,7 +19,7 @@ Install these first:
 - [Codex CLI](https://developers.openai.com/codex/cli/) if you want to switch Codex accounts.
 - [Claude Code](https://code.claude.com/docs/en/setup) if you want to switch Claude accounts.
 
-You only need the CLI you plan to use. Python 3.11 or newer is required; `uv` can download it for you. There are no third-party Python dependencies.
+You only need the CLI you plan to use. Python 3.11 or newer is required; `uv` can download it for you. The terminal commands have no third-party Python dependencies. Tray mode downloads its optional GUI dependencies through `uv` on first launch.
 
 ## 2. Try it without installing a command
 
@@ -152,6 +152,46 @@ That means:
 
 ## Everyday commands
 
+### System tray / macOS menu bar
+
+```sh
+switch_it tray
+# Without installing the command:
+uv run switch_it.py tray
+```
+
+The app stays in the system tray (Windows/Linux) or menu bar (macOS). Click its green switch icon (right-click on Windows) to see:
+
+- Saved Codex and Claude profiles, email addresses and the selected profile.
+- Account switching without opening a terminal CLI.
+- Active Codex quota windows, percent remaining, reset times in your local timezone, and plan / credit balance when returned by Codex.
+- A manual refresh action and the last refresh time. Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds).
+
+Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Adding accounts and logging in still happen through the CLI.
+
+Quota is fetched **only for the active Codex login**, through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). It does not start a conversation or model turn. Usage failure, expired logins, API-key logins and missing quota windows are displayed as unavailable rather than an estimated balance. Claude's CLI does not expose remaining quota through this integration, so the menu says so. The tray does not read Claude credentials or Keychain entries. A failed refresh clears old quota values so they cannot appear current or belong to a newly selected account.
+
+On macOS, build a standalone app you can open from Finder:
+
+```sh
+uv run switch_it.py tray --build-app
+# Creates dist/Switch-it.app. Move it to ~/Applications if desired.
+# Custom destination (must not already exist):
+switch_it tray --build-app "$HOME/Applications/Switch-it.app"
+```
+
+The bundle includes the CLI code and can be moved without keeping the source folder. It uses this machine's installed `uv` and provider CLIs. Rebuild to a new path when updating. For login startup, add the app in macOS System Settings → General → Login Items. First launch requires internet to download `pystray`, Pillow and the native backend; later launches use uv's cache. Terminal users do not download these dependencies. On Linux, a graphical session with an AppIndicator/GTK tray backend and its system libraries is required; a bare Xorg backend without menus is rejected. Windows/Linux users launch `switch_it tray` directly; `--build-app` is macOS only.
+
+You can inspect the same data without a GUI or optional dependencies:
+
+```sh
+switch_it status                 # Local account metadata only
+switch_it status --usage         # Also fetch active Codex limits
+switch_it status --usage --json  # Public metadata; never tokens or API keys
+```
+
+### Command reference
+
 | Command | What it does |
 | --- | --- |
 | `switch_it` | Choose the tool, choose the account, start the CLI |
@@ -163,6 +203,7 @@ That means:
 | `switch_it claude add NAME` | Create a separate Claude profile and sign in |
 | `switch_it codex use NAME` | Activate that Codex account and start Codex |
 | `switch_it claude use NAME` | Start Claude using that account's configuration |
+| `switch_it claude use NAME --no-start` | Remember that Claude profile without launching it |
 | `switch_it codex use NAME --no-start` | Change the active Codex login without starting the CLI |
 | `switch_it claude login NAME` | Retry or renew a login in an existing Claude profile |
 
@@ -170,13 +211,13 @@ Names can contain letters, numbers, hyphens and underscores, up to 64 characters
 
 `switch_it codex list` is read-only: it works even while another switch is running. Other Codex switching commands refuse to start until the running switch has finished.
 
-Both providers use the same colored table: profile, email and status. Color is disabled when output is redirected or `NO_COLOR` is set. On narrow terminals, both use the same compact layout.
+All CLI commands share one color scheme, including help, status, account tables, login/switch messages and errors: Codex headings are cyan, Claude headings magenta, selected accounts and successes green, warnings yellow, errors red, and secondary details dimmed. Usage bars show percent **remaining**: green above 25%, yellow at 11–25%, red at 10% or less. Color is disabled independently for redirected stdout/stderr, when `NO_COLOR` is set (even to an empty value), or in a `TERM=dumb` terminal. `status --json` always emits plain JSON. On narrow terminals, both providers use the same compact account layout.
 
 ### What does `* Selected` mean?
 
 For **Codex**, it marks a saved account matching the current local `auth.json`. It is not an online check that the token is still valid.
 
-For **Claude**, it marks the profile you last launched with `switch_it`. It does not mean that ordinary `claude` or a desktop app uses that profile. The list shows the email recorded at the last login or launch; launching checks Claude's auth status again.
+For **Claude**, it marks the profile you last selected with `switch_it`, including selection from the tray. It does not mean that ordinary `claude` or a desktop app uses that profile. The list shows the email recorded at the last login or selection; selecting checks Claude's auth status again.
 
 ## How accounts are kept separate
 
@@ -250,9 +291,15 @@ switch_it_lib/
   claude.py               # Isolated Claude profiles and launching
   common.py               # Name validation and atomic JSON writes
   ui.py                   # Shared tables, colors and arrow-key menus
+  tray.py                 # Optional system tray app and dependency bootstrap
+  desktop.py              # Public account snapshots and status command
+  usage.py                # Codex app-server quota reader
+  bundle.py               # Self-contained macOS .app builder
   __init__.py
 tests/
   test_switch_it.py       # Tests with fake CLIs and temporary account data
+  test_tray.py            # Account snapshots, quota protocol, app packaging
+  test_tray_gui.py        # Opt-in native macOS menu smoke test, with fake accounts
 ```
 
 Run tests:
@@ -262,6 +309,12 @@ uv run --python '>=3.11' python -m unittest discover -s tests -v
 ```
 
 Tests do not log in to real accounts or modify your real credentials. The suite uses POSIX shebang fake CLIs and PTY-based menu tests; on Windows those PTY and lock tests are skipped, so the automated suite is mainly intended for macOS/Linux.
+
+Optional macOS GUI smoke test (opens a tray icon for three seconds, selects a fake account and quits):
+
+```sh
+SWITCH_IT_GUI_TEST=1 uv run --with pystray==0.19.5 --with 'pillow>=10,<13' python -m unittest discover -s tests -p test_tray_gui.py -v
+```
 
 ## References
 

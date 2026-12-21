@@ -129,11 +129,17 @@ KEY_POLL_INTERVAL = 0.01
 DUMB_TERM = 'dumb'
 COLORS = {
     'title': '1;36',
+    'codex': '1;36',
+    'claude': '1;35',
     'accent': '36',
     'muted': '2',
     'selected': '1;32',
     'focus': '1',
     'plain': '0',
+    'success': '1;32',
+    'warning': '1;33',
+    'error': '1;31',
+    'info': '36',
 }
 
 # ANSI building blocks and terminal-mode escape sequences.

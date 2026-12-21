@@ -1,6 +1,5 @@
 """Snapshot and restore file-based Codex CLI logins."""
 
-import argparse
 import base64
 import json
 import os
@@ -20,7 +19,7 @@ from .constants import (AUTH_FILE, CODEX, CODEX_CONFIG_FILE, CODEX_DEVICE_AUTH_F
                         CODEX_SWITCH_LOCK, CONFIG_OVERRIDE_FLAG, CREDENTIAL_STORE_FILE,
                         CREDENTIAL_STORE_KEY, DIR_MODE, FILE_MODE, PREVIOUS_PROFILE,
                         PROVIDER_LABELS)
-from .ui import Account, choose_account, show_accounts
+from .ui import Account, ArgumentParser, choose_account, notice, show_accounts
 
 HOME = Path(os.environ.get(CODEX_HOME_ENV, CODEX_HOME_DEFAULT)).expanduser().resolve()
 STORE = HOME / CODEX_STORE_DIR
@@ -107,7 +106,7 @@ def profiles():
             result.append((path.stem, read_auth(path)))
         except ValueError as error:
             # One damaged snapshot must not make every other profile unusable.
-            print(f"Warning: skipping unreadable profile '{path.stem}': {error}", file=sys.stderr)
+            notice(f"Warning: skipping unreadable profile '{path.stem}': {error}", 'warning', file=sys.stderr)
     return result
 
 
@@ -181,7 +180,7 @@ def preserve_current(only=None, as_previous=False, exclude=None):
     while profile(name).exists():
         number += 1
         name = f"{PREVIOUS_PROFILE}-{number}"
-    print(f"Current login saved as '{name}'.")
+    notice(f"Current login saved as '{name}'.", 'success')
     write_json(profile(name), current)
 
 
@@ -210,7 +209,7 @@ def show():
     rows = account_rows()
     show_accounts(PROVIDER_LABELS[CODEX], rows, SELECTION_NOTE)
     if identity(current_auth()) and not any(row.selected for row in rows):
-        print('  Current login is not saved. Run: switch_it codex save NAME')
+        notice('  Current login is not saved. Run: switch_it codex save NAME', 'warning')
 
 
 def ensure_file_storage():
@@ -222,7 +221,7 @@ def ensure_file_storage():
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(description=__doc__, prog="switch_it codex")
+    parser = ArgumentParser(description=__doc__, prog="switch_it codex")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("list", help="List saved accounts (* = locally active)")
     save = commands.add_parser("save", help="Save the current Codex login")
@@ -275,7 +274,7 @@ def run(argv):
                                  "Sign in to the other account in the browser or use that profile.")
             write_json(target, data)
             prune_previous_duplicates()
-            print(f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.")
+            notice(f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.", 'success')
             return 0
         if args.command == "use":
             name = args.name
@@ -297,10 +296,10 @@ def run(argv):
             selected = current  # Live credentials may be fresher than the snapshot.
         preserve_current(exclude=name)
         if not activate(selected, selected_identity):
-            print("Error: another Codex session keeps replacing the login; "
-                  f"'{name}' was not activated. Close other Codex sessions and retry.", file=sys.stderr)
+            notice("Error: another Codex session keeps replacing the login; "
+                   f"'{name}' was not activated. Close other Codex sessions and retry.", 'error', file=sys.stderr)
             return 1
-        print(f"Active: {name} ({label(selected)})", flush=True)
+        notice(f"Active: {name} ({label(selected)})", 'success', flush=True)
         if launch:
             try:
                 return subprocess.run([CODEX]).returncode
@@ -315,9 +314,9 @@ def run(argv):
                     preserve_current(as_previous=True)
                     activate(selected, selected_identity)
                     detail = f" ({label(current)})" if current else ""
-                    print("Warning: another Codex session changed the login"
+                    notice("Warning: another Codex session changed the login"
                           f"{detail}; restored '{name}'. Close other Codex "
-                          "sessions before switching.", file=sys.stderr)
+                          "sessions before switching.", 'warning', file=sys.stderr)
         return 0
 
 

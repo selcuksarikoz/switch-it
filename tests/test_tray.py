@@ -2,19 +2,20 @@
 
 import json
 import os
-from pathlib import Path
 import plistlib
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from test_switch_it import agy_auth, auth
 
 from switch_it_lib import agy, claude, codex, desktop, tray, usage
 from switch_it_lib.bundle import build_app
-from test_switch_it import agy_auth, auth
 
 
 class DesktopTests(unittest.TestCase):
@@ -33,9 +34,12 @@ class DesktopTests(unittest.TestCase):
         self.agy_token = self.root / "agy-home/antigravity-oauth-token"
         self.agy_token.parent.mkdir()
         for module, attribute, value in (
-            (codex, "HOME", self.home), (codex, "STORE", self.store),
-            (codex, "AUTH", self.home / "auth.json"), (claude, "CLAUDE_STORE", self.claude),
-            (agy, "STORE", self.agy), (agy, "TOKEN", self.agy_token),
+            (codex, "HOME", self.home),
+            (codex, "STORE", self.store),
+            (codex, "AUTH", self.home / "auth.json"),
+            (claude, "CLAUDE_STORE", self.claude),
+            (agy, "STORE", self.agy),
+            (agy, "TOKEN", self.agy_token),
             (agy, "KEYCHAIN_SUPPORTED", False),
         ):
             change = patch.object(module, attribute, value)
@@ -45,12 +49,24 @@ class DesktopTests(unittest.TestCase):
         codex.AUTH.write_text(json.dumps(self.work))
         (self.store / "work.json").write_text(json.dumps(self.work))
         (self.claude / "personal").mkdir()
-        (self.claude / "personal/.switch-it.json").write_text('{"email":"personal@example.test"}')
+        (self.claude / "personal/.switch-it.json").write_text(
+            '{"email":"personal@example.test"}'
+        )
         (self.claude / "selected.json").write_text('{"name":"personal"}')
-        request = patch.object(desktop, 'claude_limits', side_effect=desktop.UsageUnavailable('Fake Claude quota unavailable'))
+        request = patch.object(
+            desktop,
+            "claude_limits",
+            side_effect=desktop.UsageUnavailable("Fake Claude quota unavailable"),
+        )
         request.start()
         self.addCleanup(request.stop)
-        request = patch.object(desktop, 'agy_limits', side_effect=desktop.AgyUsageUnavailable('Fake Antigravity quota unavailable'))
+        request = patch.object(
+            desktop,
+            "agy_limits",
+            side_effect=desktop.AgyUsageUnavailable(
+                "Fake Antigravity quota unavailable"
+            ),
+        )
         request.start()
         self.addCleanup(request.stop)
         self.agy_work = agy_auth("work@example.test", "agy-private-token")
@@ -66,8 +82,14 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(result["claude"]["accounts"][0]["selected"])
         self.assertTrue(result["agy"]["accounts"][0]["selected"])
         encoded = json.dumps(result)
-        for secret in ("private-access-token", "refresh_token", "id_token",
-                       "OPENAI_API_KEY", "agy-private-token", "fake-refresh"):
+        for secret in (
+            "private-access-token",
+            "refresh_token",
+            "id_token",
+            "OPENAI_API_KEY",
+            "agy-private-token",
+            "fake-refresh",
+        ):
             self.assertNotIn(secret, encoded)
         after = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
@@ -85,12 +107,15 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             agy.parse_token('{"token":{}}')
         with self.assertRaises(ValueError):
-            agy.decode_keychain_value(agy_auth("x@example.test", "t")['token']['access_token'])
+            agy.decode_keychain_value(
+                agy_auth("x@example.test", "t")["token"]["access_token"]
+            )
 
     def test_account_changed_during_usage_drops_outgoing_limits(self):
         def limits():
             codex.AUTH.write_text(json.dumps(auth("other", "another-private-token")))
             return [{"name": "old account's quota"}]
+
         with patch.object(desktop, "codex_limits", side_effect=limits):
             result = desktop.snapshot(True)
         self.assertEqual(result["codex"]["usage"]["buckets"], [])
@@ -98,35 +123,51 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(any(row["selected"] for row in result["codex"]["accounts"]))
 
     def test_claude_usage_refresh_and_profile_change_discard_outgoing_quota(self):
-        buckets = [{'name': 'Claude session', 'plan': None, 'credits': None, 'windows': []}]
-        with patch.object(desktop, 'codex_limits', return_value=[]), \
-                patch.object(desktop, 'claude_limits', return_value=buckets) as request:
+        buckets = [
+            {"name": "Claude session", "plan": None, "credits": None, "windows": []}
+        ]
+        with (
+            patch.object(desktop, "codex_limits", return_value=[]),
+            patch.object(desktop, "claude_limits", return_value=buckets) as request,
+        ):
             result = desktop.snapshot(True)
-        request.assert_called_once_with((self.claude / 'personal').resolve())
-        self.assertEqual(result['claude']['usage']['buckets'], buckets)
+        request.assert_called_once_with((self.claude / "personal").resolve())
+        self.assertEqual(result["claude"]["usage"]["buckets"], buckets)
+
         def change_profile(directory):
-            (self.claude / 'selected.json').unlink()
+            (self.claude / "selected.json").unlink()
             return buckets
-        with patch.object(desktop, 'codex_limits', return_value=[]), \
-                patch.object(desktop, 'claude_limits', side_effect=change_profile):
+
+        with (
+            patch.object(desktop, "codex_limits", return_value=[]),
+            patch.object(desktop, "claude_limits", side_effect=change_profile),
+        ):
             result = desktop.snapshot(True)
-        self.assertEqual(result['claude']['usage']['buckets'], [])
-        self.assertIn('changed', result['claude']['usage']['error'])
-        self.assertFalse(any(row['selected'] for row in result['claude']['accounts']))
+        self.assertEqual(result["claude"]["usage"]["buckets"], [])
+        self.assertIn("changed", result["claude"]["usage"]["error"])
+        self.assertFalse(any(row["selected"] for row in result["claude"]["accounts"]))
 
     def test_antigravity_quota_cannot_cross_accounts_during_refresh(self):
-        original = {'access_token': 'private-token', 'email': 'one@example.test'}
-        other = {'access_token': 'other-private-token', 'email': 'two@example.test'}
-        with patch.object(desktop, 'codex_limits', return_value=[]), \
-                patch.object(desktop, 'agy_limits', return_value=[{'name': 'outgoing quota'}]), \
-                patch.object(desktop, '_agy_current_auth', side_effect=[original, other, other]):
+        original = {"access_token": "private-token", "email": "one@example.test"}
+        other = {"access_token": "other-private-token", "email": "two@example.test"}
+        with (
+            patch.object(desktop, "codex_limits", return_value=[]),
+            patch.object(
+                desktop, "agy_limits", return_value=[{"name": "outgoing quota"}]
+            ),
+            patch.object(
+                desktop, "_agy_current_auth", side_effect=[original, other, other]
+            ),
+        ):
             data = desktop.snapshot(True)
-        self.assertEqual(data['agy']['usage']['buckets'], [])
-        self.assertIn('changed', data['agy']['usage']['error'])
-        self.assertNotIn('private-token', json.dumps(data))
+        self.assertEqual(data["agy"]["usage"]["buckets"], [])
+        self.assertIn("changed", data["agy"]["usage"]["error"])
+        self.assertNotIn("private-token", json.dumps(data))
 
     def test_usage_error_is_redacted_and_accounts_stay_available(self):
-        with patch.object(desktop, "codex_limits", side_effect=ValueError("private-access-token")):
+        with patch.object(
+            desktop, "codex_limits", side_effect=ValueError("private-access-token")
+        ):
             result = desktop.snapshot(True)
         self.assertTrue(result["codex"]["accounts"])
         self.assertNotIn("private-access-token", json.dumps(result))
@@ -152,7 +193,9 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual([row.name for row in claude.account_rows()], ["personal"])
 
     def test_unreadable_auth_does_not_crash_snapshot(self):
-        with patch.object(codex, "current_auth", side_effect=PermissionError("private path")):
+        with patch.object(
+            codex, "current_auth", side_effect=PermissionError("private path")
+        ):
             result = desktop.snapshot(True)
         self.assertIsNone(result["codex"]["current"])
         self.assertIn("Sign in", result["codex"]["usage"]["error"])
@@ -176,7 +219,11 @@ class DesktopTests(unittest.TestCase):
             state = root / "secret"
             argv_log = root / "argv"
             security = bin_dir / "security"
-            security.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''
+            security.write_text(
+                "#!"
+                + sys.executable
+                + "\n"
+                + textwrap.dedent("""
                 import os, pathlib, sys
                 state = pathlib.Path(os.environ['TEST_SECURITY_STORE'])
                 argv = pathlib.Path(os.environ['TEST_SECURITY_ARGV'])
@@ -193,16 +240,24 @@ class DesktopTests(unittest.TestCase):
                     state.write_text(lines[0])
                 else:
                     sys.exit(2)
-            '''))
+            """)
+            )
             security.chmod(0o755)
             token = root / "token"
-            with patch.dict(os.environ, {
-                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "",
-                    "TEST_SECURITY_STORE": str(state), "TEST_SECURITY_ARGV": str(argv_log)}), \
-                    patch.object(agy, "KEYCHAIN_SUPPORTED", True), \
-                    patch.object(agy, "TOKEN", token), \
-                    patch.object(agy, "STORE", self.agy):
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "",
+                        "TEST_SECURITY_STORE": str(state),
+                        "TEST_SECURITY_ARGV": str(argv_log),
+                    },
+                ),
+                patch.object(agy, "KEYCHAIN_SUPPORTED", True),
+                patch.object(agy, "TOKEN", token),
+                patch.object(agy, "STORE", self.agy),
+            ):
                 self.assertIsNone(agy.current_auth())
                 data = agy_auth("keychain@example.test", "keychain-private-token")
                 agy.write_current(data)
@@ -247,26 +302,50 @@ class DesktopTests(unittest.TestCase):
         app.stopping = threading.Event()
         app.commands = queue.Queue()
         app.data = {
-            "codex": {"accounts": [], "current": None, "error": None,
-                      "usage": {"buckets": [], "error": "None"}},
-            "claude": {"accounts": [], "error": None,
-                       "usage": {"buckets": [], "error": "None"}},
-            "agy": {"accounts": [{"name": "work", "email": "work@example.test", "selected": True}],
-                    "current": "work@example.test", "error": None,
-                    "usage": {"buckets": [], "error": "Antigravity usage is not fetched by switch-it."}},
+            "codex": {
+                "accounts": [],
+                "current": None,
+                "error": None,
+                "usage": {"buckets": [], "error": "None"},
+            },
+            "claude": {
+                "accounts": [],
+                "error": None,
+                "usage": {"buckets": [], "error": "None"},
+            },
+            "agy": {
+                "accounts": [
+                    {"name": "work", "email": "work@example.test", "selected": True}
+                ],
+                "current": "work@example.test",
+                "error": None,
+                "usage": {
+                    "buckets": [],
+                    "error": "Antigravity usage is not fetched by switch-it.",
+                },
+            },
             "updated_at": "2026-01-01T12:34:56+00:00",
         }
         texts = [entry.text for entry in app.menu() if isinstance(entry, Item)]
         self.assertIn("Antigravity · work", texts)
-        provider = next(entry for entry in app.menu() if isinstance(entry, Item) and entry.text == 'Antigravity · work')
-        self.assertIn('work · work@example.test', [entry.text for entry in provider.action if isinstance(entry, Item)])
+        provider = next(
+            entry
+            for entry in app.menu()
+            if isinstance(entry, Item) and entry.text == "Antigravity · work"
+        )
+        self.assertIn(
+            "work · work@example.test",
+            [entry.text for entry in provider.action if isinstance(entry, Item)],
+        )
         self.assertNotIn("Agy", texts)
         app.commands.put(("agy", "work"))
         app.commands.put(None)
         published = {}
         app.publish = lambda data, message: published.update(data=data, message=message)
-        with patch.object(tray.agy, "run", return_value=0) as switch, \
-                patch.object(tray, "snapshot", return_value=app.data):
+        with (
+            patch.object(tray.agy, "run", return_value=0) as switch,
+            patch.object(tray, "snapshot", return_value=app.data),
+        ):
             app.work()
         switch.assert_called_once_with(["use", "work", "--no-start"])
         self.assertEqual(published["message"], "Selected Antigravity: work")
@@ -274,12 +353,19 @@ class DesktopTests(unittest.TestCase):
 
 class UsageTests(unittest.TestCase):
     def test_multi_bucket_limits_keep_actual_windows_and_credit_balance(self):
-        result = usage.normalize_limits({"rateLimitsByLimitId": {
-            "codex": {"planType": "plus", "primary": {"usedPercent": 23, "windowDurationMins": 300},
-                      "secondary": {"usedPercent": 100, "windowDurationMins": 10080},
-                      "credits": {"balance": "12.5"}},
-            "other": {"primary": {"usedPercent": 125}},
-        }})
+        result = usage.normalize_limits(
+            {
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "planType": "plus",
+                        "primary": {"usedPercent": 23, "windowDurationMins": 300},
+                        "secondary": {"usedPercent": 100, "windowDurationMins": 10080},
+                        "credits": {"balance": "12.5"},
+                    },
+                    "other": {"primary": {"usedPercent": 125}},
+                }
+            }
+        )
         self.assertEqual(result[0]["windows"][0]["remaining_percent"], 77)
         self.assertEqual(result[1]["windows"][0]["remaining_percent"], 0)
         lines = desktop.quota_lines({"error": None, "buckets": result})
@@ -289,18 +375,30 @@ class UsageTests(unittest.TestCase):
 
     def test_null_and_invalid_windows_do_not_become_full_quota(self):
         self.assertRaises(ValueError, usage.normalize_limits, {"rateLimits": None})
-        result = usage.normalize_limits({"rateLimits": {"primary": {"usedPercent": float("nan")},
-                                                        "secondary": None}})
+        result = usage.normalize_limits(
+            {
+                "rateLimits": {
+                    "primary": {"usedPercent": float("nan")},
+                    "secondary": None,
+                }
+            }
+        )
         self.assertEqual(result[0]["windows"], [])
-        self.assertEqual(desktop.quota_lines({"error": None, "buckets": result}),
-                         ["No usage windows returned for this account."])
+        self.assertEqual(
+            desktop.quota_lines({"error": None, "buckets": result}),
+            ["No usage windows returned for this account."],
+        )
 
     @unittest.skipIf(os.name == "nt", "Fake executable uses a POSIX shebang")
     def test_app_server_initialization_notifications_and_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             executable = root / "codex"
-            executable.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''
+            executable.write_text(
+                "#!"
+                + sys.executable
+                + "\n"
+                + textwrap.dedent("""
                 import json, sys
                 initialized = False
                 for line in sys.stdin:
@@ -319,9 +417,12 @@ class UsageTests(unittest.TestCase):
                         }}), flush=True)
                     else:
                         sys.exit(3)
-            '''))
+            """)
+            )
             executable.chmod(0o755)
-            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):
+            with patch.dict(
+                os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            ):
                 result = usage.codex_limits(timeout=3)
             self.assertEqual(result[0]["windows"][0]["remaining_percent"], 58)
 
@@ -330,13 +431,19 @@ class UsageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "codex"
             pid_file = Path(temporary) / "pid"
-            executable.write_text("#!" + sys.executable + "\nimport os, time\n"
-                                  f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
-                                  "time.sleep(30)\n")
+            executable.write_text(
+                "#!" + sys.executable + "\nimport os, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
             executable.chmod(0o755)
-            with patch.dict(os.environ, {"PATH": temporary + os.pathsep + os.environ["PATH"]}):
-                with self.assertRaisesRegex(ValueError, "timed out"):
-                    usage.codex_limits(timeout=0.5)
+            with (
+                patch.dict(
+                    os.environ, {"PATH": temporary + os.pathsep + os.environ["PATH"]}
+                ),
+                self.assertRaisesRegex(ValueError, "timed out"),
+            ):
+                usage.codex_limits(timeout=0.5)
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
 
@@ -346,21 +453,34 @@ class BundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             entrypoint = Path(__file__).resolve().parents[1] / "switch_it.py"
-            destination = build_app(entrypoint, root / "App with spaces.app", "/path with spaces/uv", ())
+            destination = build_app(
+                entrypoint, root / "App with spaces.app", "/path with spaces/uv", ()
+            )
             contents = destination / "Contents"
             info = plistlib.loads((contents / "Info.plist").read_bytes())
             self.assertTrue(info["LSUIElement"])
-            self.assertEqual(info['CFBundleIconFile'], 'switch-it.icns')
-            self.assertTrue((contents / 'Resources/switch-it.icns').read_bytes().startswith(b'icns'))
+            self.assertEqual(info["CFBundleIconFile"], "switch-it.icns")
+            self.assertTrue(
+                (contents / "Resources/switch-it.icns").read_bytes().startswith(b"icns")
+            )
             archive = contents / "Resources/switch_it.pyz"
             with zipfile.ZipFile(archive) as bundle:
                 self.assertIn("switch_it_lib/tray.py", bundle.namelist())
-            result = subprocess.run([sys.executable, str(archive), "tray", "--help"],
-                                    capture_output=True, text=True)
+            result = subprocess.run(
+                [sys.executable, str(archive), "tray", "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--interval", result.stdout)
-            self.assertIn("'/path with spaces/uv'", (contents / "MacOS/switch-it").read_text())
+            self.assertIn(
+                "'/path with spaces/uv'", (contents / "MacOS/switch-it").read_text()
+            )
             clone = build_app(archive, root / "Clone.app", "/uv", ())
-            self.assertEqual((clone / "Contents/Resources/switch_it.pyz").read_bytes(), archive.read_bytes())
+            self.assertEqual(
+                (clone / "Contents/Resources/switch_it.pyz").read_bytes(),
+                archive.read_bytes(),
+            )
             with self.assertRaisesRegex(ValueError, "already exists"):
                 build_app(entrypoint, destination, "/uv", ())

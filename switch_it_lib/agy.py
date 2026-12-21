@@ -3,26 +3,44 @@
 import base64
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from .common import acquire_lock, close_provider_processes, validate_name, write_json
-from .constants import (AGY, AGY_FORCE_FILE_ENV, AGY_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_PREFIX,
-                        AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_TIMEOUT, AGY_LOGIN_COMMAND,
-                        AGY_LOGIN_NO_BROWSER_FLAG, AGY_STORE_DIR, AGY_SWITCH_LOCK,
-                        AGY_TOKEN_DIR_DEFAULT, AGY_TOKEN_FILE, CLAUDE_DATA_DEFAULT, DIR_MODE,
-                        FILE_MODE, PREVIOUS_PROFILE, PROVIDER_LABELS, SWITCH_IT_DATA_DIR,
-                        XDG_DATA_HOME_ENV)
+from .constants import (
+    AGY,
+    AGY_FORCE_FILE_ENV,
+    AGY_KEYCHAIN_ACCOUNT,
+    AGY_KEYCHAIN_PREFIX,
+    AGY_KEYCHAIN_SERVICE,
+    AGY_KEYCHAIN_TIMEOUT,
+    AGY_LOGIN_COMMAND,
+    AGY_LOGIN_NO_BROWSER_FLAG,
+    AGY_STORE_DIR,
+    AGY_SWITCH_LOCK,
+    AGY_TOKEN_DIR_DEFAULT,
+    AGY_TOKEN_FILE,
+    CLAUDE_DATA_DEFAULT,
+    DIR_MODE,
+    FILE_MODE,
+    PREVIOUS_PROFILE,
+    PROVIDER_LABELS,
+    SWITCH_IT_DATA_DIR,
+    XDG_DATA_HOME_ENV,
+)
 from .ui import Account, ArgumentParser, choose_account, notice, show_accounts
 
 TOKEN_DIR_RELATIVE = Path(*Path(AGY_TOKEN_DIR_DEFAULT).parts[1:])
 TOKEN = (Path.home() / TOKEN_DIR_RELATIVE / AGY_TOKEN_FILE).resolve()
-STORE = (Path(os.environ.get(XDG_DATA_HOME_ENV, CLAUDE_DATA_DEFAULT)).expanduser()
-         / SWITCH_IT_DATA_DIR / AGY_STORE_DIR)
-KEYCHAIN_SUPPORTED = sys.platform == 'darwin'
+STORE = (
+    Path(os.environ.get(XDG_DATA_HOME_ENV, CLAUDE_DATA_DEFAULT)).expanduser()
+    / SWITCH_IT_DATA_DIR
+    / AGY_STORE_DIR
+)
+KEYCHAIN_SUPPORTED = sys.platform == "darwin"
 
 
 def keychain_enabled():
@@ -33,13 +51,17 @@ def keychain_enabled():
 def parse_token(text):
     try:
         data = json.loads(text)
+        if not isinstance(data, dict):
+            raise TypeError("Antigravity credentials must be a JSON object.")
     except (TypeError, ValueError):
         raise ValueError("Invalid Antigravity credentials.") from None
-    if not isinstance(data, dict):
-        raise ValueError("Invalid Antigravity credentials.")
     source = data.get("token") if isinstance(data.get("token"), dict) else data
-    if not (source.get("access_token") or source.get("refresh_token")
-            or data.get("access_token") or data.get("refresh_token")):
+    if not (
+        source.get("access_token")
+        or source.get("refresh_token")
+        or data.get("access_token")
+        or data.get("refresh_token")
+    ):
         raise ValueError("Invalid Antigravity credentials.")
     return data
 
@@ -95,7 +117,7 @@ def encode_keychain_value(data):
 def decode_keychain_value(value):
     value = value.rstrip("\r\n")
     if value.startswith(AGY_KEYCHAIN_PREFIX):
-        payload = value[len(AGY_KEYCHAIN_PREFIX):]
+        payload = value[len(AGY_KEYCHAIN_PREFIX) :]
         try:
             raw = base64.b64decode(payload + "=" * (-len(payload) % 4), validate=True)
             text = raw.decode("utf-8")
@@ -117,15 +139,29 @@ def _security_command():
 
 def _security_run(arguments, input_text=None):
     try:
-        return subprocess.run([_security_command(), *arguments], input=input_text,
-                              capture_output=True, text=True, timeout=AGY_KEYCHAIN_TIMEOUT)
+        return subprocess.run(
+            [_security_command(), *arguments],
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=AGY_KEYCHAIN_TIMEOUT,
+            check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Antigravity Keychain access failed. Try again.") from None
 
 
 def read_keychain_token():
-    result = _security_run(["find-generic-password", "-s", AGY_KEYCHAIN_SERVICE,
-                            "-a", AGY_KEYCHAIN_ACCOUNT, "-w"])
+    result = _security_run(
+        [
+            "find-generic-password",
+            "-s",
+            AGY_KEYCHAIN_SERVICE,
+            "-a",
+            AGY_KEYCHAIN_ACCOUNT,
+            "-w",
+        ]
+    )
     if result.returncode:
         if result.returncode == 44 or "could not be found" in result.stderr.lower():
             return None
@@ -138,9 +174,18 @@ def read_keychain_token():
 
 def write_keychain_token(data):
     secret = encode_keychain_value(data)
-    result = _security_run(["add-generic-password", "-a", AGY_KEYCHAIN_ACCOUNT,
-                            "-s", AGY_KEYCHAIN_SERVICE, "-U", "-w"],
-                           secret + "\n" + secret + "\n")
+    result = _security_run(
+        [
+            "add-generic-password",
+            "-a",
+            AGY_KEYCHAIN_ACCOUNT,
+            "-s",
+            AGY_KEYCHAIN_SERVICE,
+            "-U",
+            "-w",
+        ],
+        secret + "\n" + secret + "\n",
+    )
     if result.returncode:
         raise ValueError("Could not save Antigravity credentials to macOS Keychain.")
 
@@ -180,7 +225,11 @@ def profiles():
             result.append((path.stem, read_token_file(path)))
         except ValueError as error:
             # One damaged snapshot must not make every other profile unusable.
-            notice(f"Warning: skipping unreadable profile '{path.stem}': {error}", 'warning', file=sys.stderr)
+            notice(
+                f"Warning: skipping unreadable profile '{path.stem}': {error}",
+                "warning",
+                file=sys.stderr,
+            )
     return result
 
 
@@ -188,14 +237,14 @@ def is_previous(name):
     """True for internal snapshots such as 'previous' and 'previous-2'."""
     if not name.startswith(PREVIOUS_PROFILE):
         return False
-    suffix = name[len(PREVIOUS_PROFILE):]
+    suffix = name[len(PREVIOUS_PROFILE) :]
     return suffix == "" or (suffix.startswith("-") and suffix[1:].isdigit())
 
 
 def profile_order(name):
     if not is_previous(name):
         return (0, 0, name)
-    suffix = name[len(PREVIOUS_PROFILE):]
+    suffix = name[len(PREVIOUS_PROFILE) :]
     number = int(suffix[1:]) if suffix else 1
     return (1, number, name)
 
@@ -236,9 +285,8 @@ def preserve_current(only=None, as_previous=False, exclude=None):
         if exclude in matches:
             return
         matches = [name for name in matches if name != exclude]
-    if as_previous:
-        if matches:
-            return
+    if as_previous and matches:
+        return
     if matches:
         write_json(profile(canonical(matches)), current)
         return
@@ -247,7 +295,7 @@ def preserve_current(only=None, as_previous=False, exclude=None):
     while profile(name).exists():
         number += 1
         name = f"{PREVIOUS_PROFILE}-{number}"
-    notice(f"Current login saved as '{name}'.", 'success')
+    notice(f"Current login saved as '{name}'.", "success")
     write_json(profile(name), current)
 
 
@@ -260,13 +308,15 @@ def activate(selected, selected_identity):
     return False
 
 
-SELECTION_NOTE = '* Selected = current local Antigravity login.'
+SELECTION_NOTE = "* Selected = current local Antigravity login."
 
 
 def account_rows():
     active = identity(current_auth())
     items = named_profiles()
-    matches = [name for name, data in items if active is not None and identity(data) == active]
+    matches = [
+        name for name, data in items if active is not None and identity(data) == active
+    ]
     selected = canonical(matches) if matches else None
     return [Account(name, label(data), name == selected) for name, data in items]
 
@@ -275,7 +325,7 @@ def show():
     rows = account_rows()
     show_accounts(PROVIDER_LABELS[AGY], rows, SELECTION_NOTE)
     if identity(current_auth()) and not any(row.selected for row in rows):
-        notice('  Current login is not saved. Run: switch_it agy save NAME', 'warning')
+        notice("  Current login is not saved. Run: switch_it agy save NAME", "warning")
 
 
 def isolated_login(no_browser=False):
@@ -287,7 +337,7 @@ def isolated_login(no_browser=False):
         command = [AGY, *AGY_LOGIN_COMMAND]
         if no_browser:
             command.append(AGY_LOGIN_NO_BROWSER_FLAG)
-        result = subprocess.run(command, env=env)
+        result = subprocess.run(command, env=env, check=False)
         if result.returncode:
             return result.returncode, None
         data = read_token_file(temporary / TOKEN_DIR_RELATIVE / AGY_TOKEN_FILE)
@@ -305,12 +355,16 @@ def run(argv):
     add = commands.add_parser("add", help="Sign in separately and save another account")
     add.add_argument("name")
     add.add_argument("--no-browser", action="store_true")
-    login = commands.add_parser("login", help="Re-authenticate an existing saved account")
+    login = commands.add_parser(
+        "login", help="Re-authenticate an existing saved account"
+    )
     login.add_argument("name")
     login.add_argument("--no-browser", action="store_true")
     use = commands.add_parser("use", help="Activate a saved account and launch agy")
     use.add_argument("name")
-    use.add_argument("--no-start", action="store_true", help="Only change the active login")
+    use.add_argument(
+        "--no-start", action="store_true", help="Only change the active login"
+    )
     args = parser.parse_args(argv)
     if args.command == "list":
         show()  # Read-only: no exclusive switch lock.
@@ -324,31 +378,48 @@ def run(argv):
         if args.command in ("save", "add", "login"):
             target = profile(args.name)
             if args.command == "add" and target.exists():
-                raise ValueError(f"Profile '{args.name}' already exists; choose another name.")
+                raise ValueError(
+                    f"Profile '{args.name}' already exists; choose another name."
+                )
             if args.command == "login" and not target.exists():
                 raise ValueError(f"Unknown profile: {args.name}")
             if args.command == "save" and target.exists():
-                raise ValueError(f"Profile '{args.name}' already exists; choose another name.")
+                raise ValueError(
+                    f"Profile '{args.name}' already exists; choose another name."
+                )
             close_provider_processes(AGY)
             if args.command == "save":
                 data = read_current()
                 if not data:
-                    raise ValueError("No current Antigravity login. Run switch_it agy add NAME.")
+                    raise ValueError(
+                        "No current Antigravity login. Run switch_it agy add NAME."
+                    )
             else:
                 code, data = isolated_login(getattr(args, "no_browser", False))
                 if code:
-                    notice(f"Login incomplete. Retry: switch_it agy {args.command} {args.name}",
-                           'error', file=sys.stderr)
+                    notice(
+                        f"Login incomplete. Retry: switch_it agy {args.command} {args.name}",
+                        "error",
+                        file=sys.stderr,
+                    )
                     return code
-            duplicate = [name for name, saved in named_profiles()
-                         if name != args.name and identity(saved) == identity(data)]
+            duplicate = [
+                name
+                for name, saved in named_profiles()
+                if name != args.name and identity(saved) == identity(data)
+            ]
             if duplicate:
-                raise ValueError(f"This login is already saved as '{canonical(duplicate)}'. "
-                                 "Sign in to the other account in the browser or use that profile.")
+                raise ValueError(
+                    f"This login is already saved as '{canonical(duplicate)}'. "
+                    "Sign in to the other account in the browser or use that profile."
+                )
             write_json(target, data)
             prune_previous_duplicates()
             action = "Updated" if args.command == "login" else "Saved"
-            notice(f"{action} '{args.name}' ({label(data)}). Run switch_it agy to choose it.", 'success')
+            notice(
+                f"{action} '{args.name}' ({label(data)}). Run switch_it agy to choose it.",
+                "success",
+            )
             return 0
         if args.command == "use":
             name = args.name
@@ -370,14 +441,17 @@ def run(argv):
             selected = current
         preserve_current(exclude=name)
         if not activate(selected, selected_identity):
-            notice("Error: another Antigravity session keeps replacing the login; "
-                   f"'{name}' was not activated. Close other Antigravity sessions and retry.",
-                   'error', file=sys.stderr)
+            notice(
+                "Error: another Antigravity session keeps replacing the login; "
+                f"'{name}' was not activated. Close other Antigravity sessions and retry.",
+                "error",
+                file=sys.stderr,
+            )
             return 1
-        notice(f"Active: {name} ({label(selected)})", 'success', flush=True)
+        notice(f"Active: {name} ({label(selected)})", "success", flush=True)
         if launch:
             try:
-                return subprocess.run([AGY]).returncode
+                return subprocess.run([AGY], check=False).returncode
             finally:
                 current = current_auth()
                 if current is not None and identity(current) == selected_identity:
@@ -386,7 +460,11 @@ def run(argv):
                     preserve_current(as_previous=True)
                     activate(selected, selected_identity)
                     detail = f" ({label(current)})" if current else ""
-                    notice("Warning: another Antigravity session changed the login"
-                          f"{detail}; restored '{name}'. Close other Antigravity "
-                          "sessions before switching.", 'warning', file=sys.stderr)
+                    notice(
+                        "Warning: another Antigravity session changed the login"
+                        f"{detail}; restored '{name}'. Close other Antigravity "
+                        "sessions before switching.",
+                        "warning",
+                        file=sys.stderr,
+                    )
         return 0

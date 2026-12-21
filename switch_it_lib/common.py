@@ -2,7 +2,6 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import signal
@@ -10,14 +9,26 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
+from .constants import (
+    FILE_MODE,
+    IS_WINDOWS,
+    KEEP_PROCESSES_ENV,
+    NAME_MAX_LENGTH,
+    NAME_PATTERN,
+    PROCESS_COMMAND,
+    PROCESS_MATCHERS,
+    PROCESS_POLL_INTERVAL,
+    PROCESS_STATE_COMMAND,
+    PROCESS_STOP_TIMEOUT,
+    PROVIDER_LABELS,
+    TASKKILL_COMMAND,
+    TASKKILL_FORCE_FLAG,
+    TASKKILL_PID_FLAG,
+    ZOMBIE_STATE_MARKER,
+)
 from .ui import notice
-
-from .constants import (FILE_MODE, IS_WINDOWS, KEEP_PROCESSES_ENV,
-                        NAME_MAX_LENGTH, NAME_PATTERN, PROCESS_COMMAND,
-                        PROCESS_MATCHERS, PROCESS_POLL_INTERVAL, PROCESS_STATE_COMMAND,
-                        PROCESS_STOP_TIMEOUT, PROVIDER_LABELS, TASKKILL_COMMAND,
-                        TASKKILL_FORCE_FLAG, TASKKILL_PID_FLAG, ZOMBIE_STATE_MARKER)
 
 if IS_WINDOWS:
     import msvcrt
@@ -27,7 +38,9 @@ else:
 
 def validate_name(name):
     if not re.fullmatch(NAME_PATTERN, name):
-        raise ValueError(f"Use 1–{NAME_MAX_LENGTH} letters, numbers, underscores or hyphens for the name.")
+        raise ValueError(
+            f"Use 1–{NAME_MAX_LENGTH} letters, numbers, underscores or hyphens for the name."
+        )
 
 
 def write_json(path, data):
@@ -68,9 +81,9 @@ def _parse_windows_processes(text):
             continue
         try:
             item = json.loads(line)
-            pid = int(item['ProcessId'])
-            ppid = int(item['ParentProcessId'])
-            command = item.get('CommandLine') or ''
+            pid = int(item["ProcessId"])
+            ppid = int(item["ParentProcessId"])
+            command = item.get("CommandLine") or ""
         except (ValueError, KeyError, TypeError):
             continue
         entries.append((pid, ppid, command))
@@ -81,7 +94,7 @@ def _windows_command_parts(command):
     """Split a Windows command line, keeping quoted paths as single tokens."""
     lexer = shlex.shlex(command, posix=False)
     lexer.whitespace_split = True
-    lexer.commenters = ''
+    lexer.commenters = ""
     try:
         return list(lexer)
     except ValueError:
@@ -98,14 +111,13 @@ def _executable_name(command):
         except ValueError:
             parts = []
     if not parts:
-        return ''
+        return ""
     first = parts[0]
     if len(first) >= 2 and first[0] == first[-1] and first[0] in ('"', "'"):
         first = first[1:-1]
     if IS_WINDOWS:
-        name = first.replace('\\', '/').rsplit('/', 1)[-1].lower()
-        if name.endswith('.exe'):
-            name = name[:-4]
+        name = first.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        name = name.removesuffix(".exe")
     else:
         name = Path(first).name.lower()
     return name
@@ -114,23 +126,33 @@ def _executable_name(command):
 def provider_processes(provider):
     """Find Codex/Claude CLIs, daemons and desktop apps by their process name."""
     try:
-        result = subprocess.run(PROCESS_COMMAND, capture_output=True, text=True,
-                                errors='replace')
+        result = subprocess.run(
+            PROCESS_COMMAND,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         return [], {}
     if result.returncode:
         return [], {}
-    entries = (_parse_windows_processes(result.stdout) if IS_WINDOWS
-               else _parse_posix_processes(result.stdout))
+    entries = (
+        _parse_windows_processes(result.stdout)
+        if IS_WINDOWS
+        else _parse_posix_processes(result.stdout)
+    )
     rules = PROCESS_MATCHERS[provider]
     processes, parents = [], {}
     for pid, ppid, command in entries:
         parents[pid] = ppid
         name = _executable_name(command)
         lowered = command.lower()
-        if (name in rules['executables']
-                or name.startswith(rules['prefixes'])
-                or any(marker in lowered for marker in rules['markers'])):
+        if (
+            name in rules["executables"]
+            or name.startswith(rules["prefixes"])
+            or any(marker in lowered for marker in rules["markers"])
+        ):
             processes.append((pid, name))
     return processes, parents
 
@@ -145,7 +167,9 @@ def _close_posix(targets, provider):
     remaining = [pid for pid, _ in targets]
     deadline = time.monotonic() + PROCESS_STOP_TIMEOUT
     while remaining and time.monotonic() < deadline:
-        remaining = [pid for pid in remaining if process_alive(pid) and not process_zombie(pid)]
+        remaining = [
+            pid for pid in remaining if process_alive(pid) and not process_zombie(pid)
+        ]
         if remaining:
             time.sleep(PROCESS_POLL_INTERVAL)
     for pid in remaining:
@@ -155,7 +179,11 @@ def _close_posix(targets, provider):
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        notice(f"Warning: force-closed {provider} process {pid}.", 'warning', file=sys.stderr)
+        notice(
+            f"Warning: force-closed {provider} process {pid}.",
+            "warning",
+            file=sys.stderr,
+        )
 
 
 def _close_windows(targets, provider):
@@ -164,12 +192,18 @@ def _close_windows(targets, provider):
         try:
             result = subprocess.run(
                 [TASKKILL_COMMAND, TASKKILL_PID_FLAG, str(pid), TASKKILL_FORCE_FLAG],
-                capture_output=True, text=True, check=False,
+                capture_output=True,
+                text=True,
+                check=False,
             )
         except OSError:
             result = None
         if result is None or result.returncode:
-            notice(f"Warning: could not close {provider} process {pid}.", 'warning', file=sys.stderr)
+            notice(
+                f"Warning: could not close {provider} process {pid}.",
+                "warning",
+                file=sys.stderr,
+            )
     remaining = [pid for pid, _ in targets]
     deadline = time.monotonic() + PROCESS_STOP_TIMEOUT
     while remaining and time.monotonic() < deadline:
@@ -177,7 +211,11 @@ def _close_windows(targets, provider):
         if remaining:
             time.sleep(PROCESS_POLL_INTERVAL)
     for pid in remaining:
-        notice(f"Warning: force-closed {provider} process {pid}.", 'warning', file=sys.stderr)
+        notice(
+            f"Warning: force-closed {provider} process {pid}.",
+            "warning",
+            file=sys.stderr,
+        )
 
 
 def close_provider_processes(provider):
@@ -198,8 +236,11 @@ def close_provider_processes(provider):
     if not targets:
         return
     names = ", ".join(sorted({name for _, name in targets}))
-    notice(f"Closing {len(targets)} {PROVIDER_LABELS.get(provider, provider.title())} process(es): {names}.",
-           'warning', flush=True)
+    notice(
+        f"Closing {len(targets)} {PROVIDER_LABELS.get(provider, provider.title())} process(es): {names}.",
+        "warning",
+        flush=True,
+    )
     if IS_WINDOWS:
         _close_windows(targets, provider)
     else:
@@ -211,7 +252,12 @@ def process_zombie(pid):
     if IS_WINDOWS:
         return False
     try:
-        result = subprocess.run([*PROCESS_STATE_COMMAND, str(pid)], capture_output=True, text=True)
+        result = subprocess.run(
+            [*PROCESS_STATE_COMMAND, str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     except OSError:
         return False
     return ZOMBIE_STATE_MARKER in result.stdout
@@ -233,7 +279,7 @@ def acquire_lock(stream, message):
     if IS_WINDOWS:
         try:
             if os.fstat(stream.fileno()).st_size == 0:
-                stream.write('\0')
+                stream.write("\0")
                 stream.flush()
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)

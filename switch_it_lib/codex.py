@@ -3,22 +3,32 @@
 import base64
 import json
 import os
-from pathlib import Path
-import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
+from pathlib import Path
 
 from .common import acquire_lock, close_provider_processes, validate_name, write_json
-from .constants import (AUTH_FILE, CODEX, CODEX_CONFIG_FILE, CODEX_DEVICE_AUTH_FLAG,
-                        CODEX_HOME_DEFAULT, CODEX_HOME_ENV, CODEX_LOGIN_COMMAND, CODEX_STORE_DIR,
-                        CODEX_SWITCH_LOCK, CONFIG_OVERRIDE_FLAG, CREDENTIAL_STORE_FILE,
-                        CREDENTIAL_STORE_KEY, DIR_MODE, FILE_MODE, PREVIOUS_PROFILE,
-                        PROVIDER_LABELS)
+from .constants import (
+    AUTH_FILE,
+    CODEX,
+    CODEX_CONFIG_FILE,
+    CODEX_DEVICE_AUTH_FLAG,
+    CODEX_HOME_DEFAULT,
+    CODEX_HOME_ENV,
+    CODEX_LOGIN_COMMAND,
+    CODEX_STORE_DIR,
+    CODEX_SWITCH_LOCK,
+    CONFIG_OVERRIDE_FLAG,
+    CREDENTIAL_STORE_FILE,
+    CREDENTIAL_STORE_KEY,
+    DIR_MODE,
+    FILE_MODE,
+    PREVIOUS_PROFILE,
+    PROVIDER_LABELS,
+)
 from .ui import Account, ArgumentParser, choose_account, notice, show_accounts
 
 HOME = Path(os.environ.get(CODEX_HOME_ENV, CODEX_HOME_DEFAULT)).expanduser().resolve()
@@ -33,12 +43,16 @@ def read_auth(path):
         data = json.loads(path.read_text())
         tokens = data.get("tokens") or {}
         if not isinstance(tokens, dict):
-            raise ValueError()
-        if not (tokens.get("access_token") or tokens.get("refresh_token")
-                or tokens.get("id_token") or data.get("OPENAI_API_KEY")):
+            raise TypeError("Codex tokens must be a JSON object.")
+        if not (
+            tokens.get("access_token")
+            or tokens.get("refresh_token")
+            or tokens.get("id_token")
+            or data.get("OPENAI_API_KEY")
+        ):
             raise ValueError()
         return data
-    except (ValueError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         raise ValueError(f"Invalid authentication file: {path}") from None
 
 
@@ -106,7 +120,11 @@ def profiles():
             result.append((path.stem, read_auth(path)))
         except ValueError as error:
             # One damaged snapshot must not make every other profile unusable.
-            notice(f"Warning: skipping unreadable profile '{path.stem}': {error}", 'warning', file=sys.stderr)
+            notice(
+                f"Warning: skipping unreadable profile '{path.stem}': {error}",
+                "warning",
+                file=sys.stderr,
+            )
     return result
 
 
@@ -114,14 +132,14 @@ def is_previous(name):
     """True for internal snapshots such as 'previous' and 'previous-2'."""
     if not name.startswith(PREVIOUS_PROFILE):
         return False
-    suffix = name[len(PREVIOUS_PROFILE):]
+    suffix = name[len(PREVIOUS_PROFILE) :]
     return suffix == "" or (suffix.startswith("-") and suffix[1:].isdigit())
 
 
 def profile_order(name):
     if not is_previous(name):
         return (0, 0, name)
-    suffix = name[len(PREVIOUS_PROFILE):]
+    suffix = name[len(PREVIOUS_PROFILE) :]
     number = int(suffix[1:]) if suffix else 1
     return (1, number, name)
 
@@ -169,9 +187,8 @@ def preserve_current(only=None, as_previous=False, exclude=None):
             # Excluding it must not fall through to a 'previous' duplicate.
             return
         matches = [name for name in matches if name != exclude]
-    if as_previous:
-        if matches:
-            return  # Already saved under a real name; no need for a duplicate.
+    if as_previous and matches:
+        return  # Already saved under a real name; no need for a duplicate.
     if matches:
         write_json(profile(canonical(matches)), current)
         return
@@ -180,7 +197,7 @@ def preserve_current(only=None, as_previous=False, exclude=None):
     while profile(name).exists():
         number += 1
         name = f"{PREVIOUS_PROFILE}-{number}"
-    notice(f"Current login saved as '{name}'.", 'success')
+    notice(f"Current login saved as '{name}'.", "success")
     write_json(profile(name), current)
 
 
@@ -193,31 +210,44 @@ def activate(selected, selected_identity):
     return False
 
 
-SELECTION_NOTE = '* Selected = current local Codex login.'
+SELECTION_NOTE = "* Selected = current local Codex login."
 
 
 def account_rows():
     active = identity(current_auth())
     items = named_profiles()
-    matches = [name for name, data in items if active is not None and identity(data) == active]
+    matches = [
+        name for name, data in items if active is not None and identity(data) == active
+    ]
     selected = canonical(matches) if matches else None
-    return [Account(name, 'API key' if api_key_only(data) else claims(data).get('email', 'ChatGPT'),
-                    name == selected, label(data)) for name, data in items]
+    return [
+        Account(
+            name,
+            "API key" if api_key_only(data) else claims(data).get("email", "ChatGPT"),
+            name == selected,
+            label(data),
+        )
+        for name, data in items
+    ]
 
 
 def show():
     rows = account_rows()
     show_accounts(PROVIDER_LABELS[CODEX], rows, SELECTION_NOTE)
     if identity(current_auth()) and not any(row.selected for row in rows):
-        notice('  Current login is not saved. Run: switch_it codex save NAME', 'warning')
+        notice(
+            "  Current login is not saved. Run: switch_it codex save NAME", "warning"
+        )
 
 
 def ensure_file_storage():
     path = HOME / CODEX_CONFIG_FILE
     config = tomllib.loads(path.read_text()) if path.exists() else {}
     if config.get(CREDENTIAL_STORE_KEY, CREDENTIAL_STORE_FILE) != CREDENTIAL_STORE_FILE:
-        raise ValueError(f'This tool requires {CREDENTIAL_STORE_KEY} = "{CREDENTIAL_STORE_FILE}" '
-                         f'in {CODEX_HOME_ENV}/config.toml.')
+        raise ValueError(
+            f'This tool requires {CREDENTIAL_STORE_KEY} = "{CREDENTIAL_STORE_FILE}" '
+            f"in {CODEX_HOME_ENV}/config.toml."
+        )
 
 
 def run(argv):
@@ -231,7 +261,9 @@ def run(argv):
     add.add_argument("--device-auth", action="store_true")
     use = commands.add_parser("use", help="Activate a saved account and launch Codex")
     use.add_argument("name")
-    use.add_argument("--no-start", action="store_true", help="Only change the active login")
+    use.add_argument(
+        "--no-start", action="store_true", help="Only change the active login"
+    )
     args = parser.parse_args(argv)
     if args.command == "list":
         show()  # Read-only: no storage guard, no exclusive switch lock.
@@ -248,38 +280,63 @@ def run(argv):
         if args.command in ("save", "add"):
             target = profile(args.name)
             if target.exists():
-                raise ValueError(f"Profile '{args.name}' already exists; choose another name.")
+                raise ValueError(
+                    f"Profile '{args.name}' already exists; choose another name."
+                )
             close_provider_processes(CODEX)
             if args.command == "save":
                 data = read_auth(AUTH)
                 if not data:
-                    raise ValueError("No current file-based login. Run switch_it codex add NAME.")
+                    raise ValueError(
+                        "No current file-based login. Run switch_it codex add NAME."
+                    )
             else:
                 if not shutil.which(CODEX):
                     raise ValueError(f"{CODEX} is not on PATH.")
-                with tempfile.TemporaryDirectory(prefix="login-", dir=STORE) as temporary:
-                    command = [CODEX, CONFIG_OVERRIDE_FLAG,
-                               f'{CREDENTIAL_STORE_KEY}="{CREDENTIAL_STORE_FILE}"', CODEX_LOGIN_COMMAND]
+                with tempfile.TemporaryDirectory(
+                    prefix="login-", dir=STORE
+                ) as temporary:
+                    command = [
+                        CODEX,
+                        CONFIG_OVERRIDE_FLAG,
+                        f'{CREDENTIAL_STORE_KEY}="{CREDENTIAL_STORE_FILE}"',
+                        CODEX_LOGIN_COMMAND,
+                    ]
                     if args.device_auth:
                         command.append(CODEX_DEVICE_AUTH_FLAG)
-                    result = subprocess.run(command, env={**os.environ, CODEX_HOME_ENV: str(temporary)})
+                    result = subprocess.run(
+                        command,
+                        env={**os.environ, CODEX_HOME_ENV: str(temporary)},
+                        check=False,
+                    )
                     if result.returncode:
                         return result.returncode
                     data = read_auth(Path(temporary) / AUTH_FILE)
                     if not data:
                         raise ValueError("Login did not produce a file-based session.")
-            duplicate = [name for name, saved in named_profiles() if identity(saved) == identity(data)]
+            duplicate = [
+                name
+                for name, saved in named_profiles()
+                if identity(saved) == identity(data)
+            ]
             if duplicate:
-                raise ValueError(f"This login is already saved as '{canonical(duplicate)}'. "
-                                 "Sign in to the other account in the browser or use that profile.")
+                raise ValueError(
+                    f"This login is already saved as '{canonical(duplicate)}'. "
+                    "Sign in to the other account in the browser or use that profile."
+                )
             write_json(target, data)
             prune_previous_duplicates()
-            notice(f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.", 'success')
+            notice(
+                f"Saved '{args.name}' ({label(data)}). Run switch_it codex to choose it.",
+                "success",
+            )
             return 0
         if args.command == "use":
             name = args.name
         else:
-            name = choose_account(PROVIDER_LABELS[CODEX], account_rows(), SELECTION_NOTE)
+            name = choose_account(
+                PROVIDER_LABELS[CODEX], account_rows(), SELECTION_NOTE
+            )
             if name is None:
                 return 0
         target = profile(name)
@@ -296,13 +353,17 @@ def run(argv):
             selected = current  # Live credentials may be fresher than the snapshot.
         preserve_current(exclude=name)
         if not activate(selected, selected_identity):
-            notice("Error: another Codex session keeps replacing the login; "
-                   f"'{name}' was not activated. Close other Codex sessions and retry.", 'error', file=sys.stderr)
+            notice(
+                "Error: another Codex session keeps replacing the login; "
+                f"'{name}' was not activated. Close other Codex sessions and retry.",
+                "error",
+                file=sys.stderr,
+            )
             return 1
-        notice(f"Active: {name} ({label(selected)})", 'success', flush=True)
+        notice(f"Active: {name} ({label(selected)})", "success", flush=True)
         if launch:
             try:
-                return subprocess.run([CODEX]).returncode
+                return subprocess.run([CODEX], check=False).returncode
             finally:
                 current = current_auth()
                 if current is not None and identity(current) == selected_identity:
@@ -314,10 +375,11 @@ def run(argv):
                     preserve_current(as_previous=True)
                     activate(selected, selected_identity)
                     detail = f" ({label(current)})" if current else ""
-                    notice("Warning: another Codex session changed the login"
-                          f"{detail}; restored '{name}'. Close other Codex "
-                          "sessions before switching.", 'warning', file=sys.stderr)
+                    notice(
+                        "Warning: another Codex session changed the login"
+                        f"{detail}; restored '{name}'. Close other Codex "
+                        "sessions before switching.",
+                        "warning",
+                        file=sys.stderr,
+                    )
         return 0
-
-
-

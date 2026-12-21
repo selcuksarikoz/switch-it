@@ -92,6 +92,20 @@ class ClaudeUsageTests(unittest.TestCase):
                 self.fetch()
             self.assertNotIn('private', str(caught.exception))
 
+    def test_auth_error_names_the_isolated_profile_login_command(self):
+        self.opener.open.side_effect = HTTPError('https://api.anthropic.com/api/oauth/usage',
+                                                401, 'unauthorized', {}, io.BytesIO())
+        with self.assertRaisesRegex(usage.UsageUnavailable, 'switch_it claude login work'):
+            self.fetch()
+
+    def test_usage_permission_error_does_not_incorrectly_claim_logged_out(self):
+        self.opener.open.side_effect = HTTPError('https://api.anthropic.com/api/oauth/usage',
+                                                403, 'forbidden', {}, io.BytesIO())
+        with self.assertRaises(usage.UsageUnavailable) as caught:
+            self.fetch()
+        self.assertNotIn('sign-in', str(caught.exception))
+        self.assertNotIn('login', str(caught.exception))
+
     def test_invalid_or_missing_windows_never_become_full_quota(self):
         for value in (None, {}, {'five_hour': {'utilization': True}},
                       {'five_hour': {'utilization': float('nan')}},

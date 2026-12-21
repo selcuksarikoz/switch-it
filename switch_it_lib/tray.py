@@ -12,7 +12,7 @@ import threading
 
 from . import agy, claude, codex
 from .constants import PROVIDER_LABELS
-from .desktop import quota_lines, snapshot
+from .desktop import quota_lines, snapshot, window_label
 from .ui import ArgumentParser, notice
 
 TRAY_DEPENDENCIES = ("pystray==0.19.5", "pillow>=10,<13")
@@ -38,6 +38,57 @@ def _icon_class(pystray):
 
 def _label(value):
     return " ".join(str(value).split())[:180]
+
+
+def _usage_status(provider, state):
+    message = state['usage']['error'] or ''
+    lower = message.lower()
+    selected = next((row['name'] for row in state['accounts'] if row['selected']), None)
+    if 'choose refresh' in lower:
+        return 'Loading usage…'
+    if 'select a claude profile' in lower:
+        return 'Choose an account'
+    if 'api-key' in lower:
+        return 'No subscription quota'
+    if 'expired' in lower or 'sign in' in lower or 'sign-in' in lower:
+        return f'Sign in to {selected}' if provider == 'claude' and selected else 'Sign in required'
+    if 'keychain' in lower:
+        return 'Allow Keychain access'
+    if 'rate limit' in lower:
+        return 'Usage temporarily limited'
+    if 'changed' in lower:
+        return 'Account changed · refresh'
+    return 'Usage unavailable'
+
+
+def _quota_summary(provider, state):
+    """Keep the main menu short; reset times and extra limits live in the submenu."""
+    usage = state['usage']
+    if usage['error']:
+        return [_usage_status(provider, state)]
+    buckets = usage['buckets']
+    if provider == 'claude':
+        # Session and weekly limits apply across models; the optional model
+        # limits remain available in the provider submenu.
+        common = [window for bucket in buckets for window in bucket['windows']
+                  if window['window'] in ('five_hour', 'seven_day')]
+        if common:
+            buckets = [{'name': '', 'windows': common}]
+    lines = []
+    for bucket in buckets:
+        parts = []
+        for window in sorted(bucket['windows'], key=lambda value: value['duration_minutes'] or float('inf')):
+            label = 'Week' if window['duration_minutes'] == 10080 else window_label(window)
+            parts.append(f"{label} {window['remaining_percent']:g}%")
+        if not parts:
+            continue
+        name = bucket['name']
+        if provider == 'agy':
+            name = {'Gemini Models': 'Gemini', 'Claude and GPT models': 'Claude/GPT'}.get(name, name)
+        elif len(buckets) == 1:
+            name = ''
+        lines.append((name + ' · ' if name else '') + ' · '.join(parts) + ' left')
+    return lines or ['Usage unavailable']
 
 
 class TrayApp:
@@ -108,37 +159,56 @@ class TrayApp:
 
     def menu(self):
         item, menu = self.api.MenuItem, self.api.Menu
-        entries = [item("switch-it", None, enabled=False)]
+        entries = []
         for provider in ("codex", "claude", "agy"):
             state = self.data[provider]
-            entries.append(menu.SEPARATOR)
-            entries.append(item(PROVIDER_LABELS[provider], None, enabled=False))
+            if entries:
+                entries.append(menu.SEPARATOR)
+            accounts = []
             if state["error"]:
-                entries.append(item(state["error"], None, enabled=False))
+                accounts.append(item('Accounts unavailable', None, enabled=False))
             if not state["accounts"]:
-                entries.append(item("No saved accounts · add them with the CLI", None, enabled=False))
+                accounts.append(item('No saved accounts', None, enabled=False))
             for row in state["accounts"]:
                 def action(p, name):
                     def select(icon, menu_item):
                         self.request(p, name)
                     return select
-                entries.append(item(
+                accounts.append(item(
                     _label(f"{row['name']} · {row['email']}"), action(provider, row["name"]),
                     checked=lambda menu_item, selected=row["selected"]: selected,
                     enabled=not self.busy,
                 ))
             if provider in ("codex", "agy") and state["current"] and not any(r["selected"] for r in state["accounts"]):
-                entries.append(item(_label(f"Active (unsaved): {state['current']}"), None, enabled=False))
-            if provider == "claude":
-                entries.append(item("✓ = last selected switch_it profile", None, enabled=False))
-            for line in quota_lines(state["usage"]):
+                accounts.append(item(_label(state['current']), None, enabled=False))
+            accounts.append(menu.SEPARATOR)
+            usage = state['usage']
+            if usage['error']:
+                status = _usage_status(provider, state)
+                selected = next((row['name'] for row in state['accounts'] if row['selected']), None)
+                if provider == 'claude' and status.startswith('Sign in') and selected:
+                    status = f'Run switch_it claude login {selected}'
+                accounts.append(item(_label(status), None, enabled=False))
+            else:
+                # Plans and balances are available in CLI status. Keep only
+                # quota windows and their reset times in this detail view.
+                details = {'error': None, 'buckets': [{**bucket, 'plan': None, 'credits': None}
+                                                    for bucket in usage['buckets']]}
+                for line in quota_lines(details):
+                    accounts.append(item(_label(line), None, enabled=False))
+            selected = next((row['name'] for row in state['accounts'] if row['selected']), None)
+            title = PROVIDER_LABELS[provider]
+            if selected:
+                title += ' · ' + selected
+            entries.append(item(_label(title), menu(*accounts)))
+            for line in _quota_summary(provider, state):
                 entries.append(item(_label(line), None, enabled=False))
+        if not self.busy and self.message not in ('Ready', 'Updated') and not self.message.startswith('Selected '):
+            entries.extend([menu.SEPARATOR, item(_label(self.message), None, enabled=False)])
         entries.extend([
             menu.SEPARATOR,
-            item(_label(self.message), None, enabled=False),
-            item("Last refresh: " + self.data["updated_at"][11:19], None, enabled=False),
-            item("Refresh accounts and usage", lambda icon, entry: self.request(), enabled=not self.busy),
-            item("Quit switch-it", lambda icon, entry: self.quit()),
+            item(self.message if self.busy else 'Refresh', lambda icon, entry: self.request(), enabled=not self.busy),
+            item('Quit', lambda icon, entry: self.quit()),
         ])
         return menu(*entries)
 

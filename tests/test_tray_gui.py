@@ -35,7 +35,8 @@ class TrayGuiTests(unittest.TestCase):
                 patch("switch_it_lib.tray.codex.run", return_value=0) as switch:
             app = TrayApp(pystray, _image(), 120)
             def choose_personal():
-                entry = next(item for item in app.icon.menu.items if item.text.startswith("personal ·"))
+                provider = next(item for item in app.icon.menu.items if item.text.startswith('Codex ·'))
+                entry = next(item for item in provider.submenu.items if item.text.startswith("personal ·"))
                 entry(app.icon)
             click = threading.Timer(1, lambda: app.on_ui(choose_personal))
             timer = threading.Timer(3, lambda: app.on_ui(app.quit))

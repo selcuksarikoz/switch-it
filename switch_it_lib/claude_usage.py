@@ -72,7 +72,8 @@ def _credentials(directory):
             raise UsageUnavailable('Allow Claude profile access in Keychain to see usage.')
     path = directory / '.credentials.json'
     if not path.is_file():
-        raise UsageUnavailable('Claude credentials unavailable. Sign in to this profile again.')
+        raise UsageUnavailable(f'Claude profile {directory.name!r} needs sign-in. '
+                               f'Run switch_it claude login {directory.name}.')
     return json.loads(path.read_text())
 
 
@@ -130,10 +131,12 @@ def claude_limits(directory, timeout=15):
         oauth = credentials.get('claudeAiOauth') if isinstance(credentials, dict) else None
         token = oauth.get('accessToken') if isinstance(oauth, dict) else None
         if not isinstance(token, str) or not token.strip():
-            raise UsageUnavailable('Claude credentials unavailable. Sign in to this profile again.')
+            raise UsageUnavailable(f'Claude profile {directory.name!r} needs sign-in. '
+                                   f'Run switch_it claude login {directory.name}.')
         expires = oauth.get('expiresAt')
         if isinstance(expires, (int, float)) and expires / 1000 <= time.time():
-            raise UsageUnavailable('Claude login expired. Open this profile in Claude to renew it.')
+            raise UsageUnavailable(f'Claude profile {directory.name!r} login expired. '
+                                   f'Run switch_it claude login {directory.name}.')
         identity = (str(directory), hashlib.sha256(token.encode()).hexdigest())
         now = time.monotonic()
         cached = _cache.get(identity)
@@ -156,8 +159,11 @@ def claude_limits(directory, timeout=15):
             if error.code == 429:
                 message = 'Claude usage is rate limited. Wait a few minutes before refreshing.'
                 _cache[identity] = (now + _retry_seconds(error.headers.get('Retry-After')), None, message)
-            elif error.code in (401, 403):
-                message = 'Claude usage access denied. Sign in to this profile again.'
+            elif error.code == 401:
+                message = (f'Claude profile {directory.name!r} needs sign-in. '
+                           f'Run switch_it claude login {directory.name}.')
+            elif error.code == 403:
+                message = 'Claude usage access is unavailable for this profile.'
             else:
                 message = 'Claude usage unavailable. Try again later.'
             error.close()

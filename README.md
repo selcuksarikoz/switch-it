@@ -216,16 +216,18 @@ uv run switch_it.py tray
 
 The app stays in the system tray (Windows/Linux) or menu bar (macOS). On macOS it stays out of the Dock and Cmd-Tab, whether opened from Finder or the CLI. The app has a mint-and-white switch icon; its menu bar symbol adapts to light and dark mode. Click the switch icon (right-click on Windows) to see:
 
-- Saved Codex, Claude and Antigravity profiles, email addresses and the selected profile.
-- Account switching without opening a terminal CLI.
-- Active Codex quota windows, percent remaining, reset times in your local timezone, and plan / credit balance when returned by Codex.
-- Selected Claude profile's session and weekly quota, reset times, and model-specific windows when available.
-- Antigravity's model-group quotas, read through its official `agy usage --json` command (CLI v1.5.22 or later).
-- A manual refresh action and the last refresh time. Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds).
+- Each provider and its selected account, followed by a short quota summary: `5h 68% · Week 79% left`.
+- Separate Gemini and Claude/GPT quota summaries for Antigravity.
+- Account switching, email addresses, exact reset times and extra model limits inside each provider's submenu.
+- Refresh and Quit. Routine status messages, plan labels and timestamps stay out of the tray menu.
+
+Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds). Complete plan and credit information remains available through `switch_it status --usage`.
 
 Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Antigravity selection changes its CLI credential store like `switch_it agy use`. Adding accounts and logging in still happen through the CLI.
 
 Codex quota comes from the active login through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). Claude quota comes from the selected profile through `https://api.anthropic.com/api/oauth/usage`, an internal endpoint that can change. This reads that profile's Claude-managed OAuth credential (its directory-specific Keychain item on macOS, or `.credentials.json` in the profile directory). It never falls back to another profile or the default Claude login, prints credentials, or refreshes/writes Claude tokens. macOS may ask for Keychain access. If the login expires, open that profile with `switch_it claude use NAME` to renew it, or run `switch_it claude login NAME`.
+
+An ordinary `claude auth login` signs in to Claude's default profile. It does not sign in to a saved switch-it profile. For a profile named `personal`, use `switch_it claude login personal`; the tray's sign-in message identifies the affected profile and its submenu shows the exact command.
 
 Antigravity quota comes from the official [`agy usage --json` command](https://antigravity.google/docs/cli/commands/usage/), without print mode or a model prompt. Each model group's `remaining_fraction` is multiplied by 100, preserving its weekly/five-hour windows and exact reset timestamps. No plan tier or percentage is guessed when the CLI omits it. The CLI handles authentication and token renewal itself.
 

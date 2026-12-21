@@ -257,8 +257,9 @@ class DesktopTests(unittest.TestCase):
             "updated_at": "2026-01-01T12:34:56+00:00",
         }
         texts = [entry.text for entry in app.menu() if isinstance(entry, Item)]
-        self.assertIn("Antigravity", texts)
-        self.assertIn("work · work@example.test", texts)
+        self.assertIn("Antigravity · work", texts)
+        provider = next(entry for entry in app.menu() if isinstance(entry, Item) and entry.text == 'Antigravity · work')
+        self.assertIn('work · work@example.test', [entry.text for entry in provider.action if isinstance(entry, Item)])
         self.assertNotIn("Agy", texts)
         app.commands.put(("agy", "work"))
         app.commands.put(None)

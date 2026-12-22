@@ -56,9 +56,35 @@ def selected_profile():
 _KEYCHAIN_TIMEOUT = 10
 # Long enough to read and answer the macOS "allow access" prompt.
 _KEYCHAIN_PROMPT_TIMEOUT = 120
+# Only real Keychain failures mention Keychain: the tray turns that word into
+# a clickable "Allow Keychain access" action.
+KEYCHAIN_DENIED = "Allow Claude profile access in Keychain to see usage."
+KEYCHAIN_TIMED_OUT = (
+    "Keychain did not answer in time. Allow Claude profile access in Keychain."
+)
+CONNECTION_FAILED = "Claude usage unavailable. Check your connection and try again."
+RESPONSE_UNREADABLE = "Claude usage response could not be read. Try again later."
+
+
+def _unreadable_login(directory):
+    return UsageUnavailable(
+        f"Claude profile {directory.name!r} login could not be read. "
+        f"Sign in again with switch_it claude login {directory.name}."
+    )
 
 
 def _credentials(directory, timeout=_KEYCHAIN_TIMEOUT):
+    try:
+        return _read_credentials(directory, timeout)
+    except UsageUnavailable:
+        raise
+    except subprocess.TimeoutExpired:
+        raise UsageUnavailable(KEYCHAIN_TIMED_OUT) from None
+    except (OSError, ValueError, UnicodeError):
+        raise _unreadable_login(directory) from None
+
+
+def _read_credentials(directory, timeout):
     if sys.platform == "darwin":
         # Match CLAUDE_CONFIG_DIR passed by claude_env; never fall back to the
         # default service, which could belong to an entirely different account.
@@ -84,9 +110,7 @@ def _credentials(directory, timeout=_KEYCHAIN_TIMEOUT):
                 raw = bytes.fromhex(raw).decode("utf-8")
             return json.loads(raw)
         if result.returncode != 44:  # Item not found; permission denial is final.
-            raise UsageUnavailable(
-                "Allow Claude profile access in Keychain to see usage."
-            )
+            raise UsageUnavailable(KEYCHAIN_DENIED)
     path = directory / ".credentials.json"
     if not path.is_file():
         raise UsageUnavailable(
@@ -104,18 +128,7 @@ def request_keychain_access(directory):
     """
     if sys.platform != "darwin":
         return
-    try:
-        _credentials(directory, timeout=_KEYCHAIN_PROMPT_TIMEOUT)
-    except UsageUnavailable:
-        raise
-    except subprocess.TimeoutExpired:
-        raise UsageUnavailable(
-            "Keychain prompt timed out. Choose Allow Keychain access again."
-        ) from None
-    except (OSError, ValueError, UnicodeError):
-        raise UsageUnavailable(
-            "Claude credentials in Keychain could not be read."
-        ) from None
+    _credentials(directory, timeout=_KEYCHAIN_PROMPT_TIMEOUT)
 
 
 def normalize_limits(data, plan=None):
@@ -197,7 +210,8 @@ def _renewed_oauth(directory):
     oauth, token = _oauth_token(_credentials(directory), directory)
     if _token_expires_soon(oauth):
         raise UsageUnavailable(
-            "Claude usage unavailable. Check login, Keychain access and connection."
+            "Claude usage unavailable: Claude Code could not renew this "
+            "profile's access token. Try again later."
         )
     return oauth, token
 
@@ -221,6 +235,9 @@ def claude_limits(directory, timeout=15):
     try:
         # Honor the same authentication-override guard as profile switching.
         claude.claude_env(directory)
+    except ValueError as error:
+        raise UsageUnavailable(str(error)) from None
+    try:
         oauth, token = _oauth_token(_credentials(directory), directory)
         if _token_expires_soon(oauth):
             # Access tokens are short-lived; an expired one is not a logout.
@@ -282,14 +299,8 @@ def claude_limits(directory, timeout=15):
         return buckets
     except UsageUnavailable:
         raise
-    except (
-        OSError,
-        URLError,
-        subprocess.TimeoutExpired,
-        ValueError,
-        UnicodeError,
-        AttributeError,
-    ):
-        raise UsageUnavailable(
-            "Claude usage unavailable. Check login, Keychain access and connection."
-        ) from None
+    except (OSError, URLError, subprocess.TimeoutExpired):
+        # Credential reads map their own failures; what is left is the network.
+        raise UsageUnavailable(CONNECTION_FAILED) from None
+    except (ValueError, UnicodeError, AttributeError):
+        raise UsageUnavailable(RESPONSE_UNREADABLE) from None

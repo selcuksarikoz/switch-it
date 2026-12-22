@@ -162,6 +162,7 @@ class ClaudeUsageTests(unittest.TestCase):
                 self.assertIn("unavailable", message)
                 self.assertNotIn("sign-in", message)
                 self.assertNotIn("expired", message)
+                self.assertNotIn("Keychain", message)
 
     def test_renewal_that_clears_dead_login_reports_needs_sign_in(self):
         self.credentials["claudeAiOauth"]["expiresAt"] = 1
@@ -253,6 +254,46 @@ class ClaudeUsageTests(unittest.TestCase):
         buckets = self.fetch()
         self.assertNotIn(stale_key, usage._cache)
         self.assertEqual(buckets[0]["windows"][0]["remaining_percent"], 62.5)
+
+    def test_only_keychain_failures_mention_keychain(self):
+        # The tray turns "Keychain" into an Allow Keychain access action, so
+        # network and response failures must not use that word.
+        failures = (
+            (usage.URLError("offline"), "connection"),
+            (TimeoutError("slow"), "connection"),
+            (ValueError("bad json"), "could not be read"),
+        )
+        for failure, pattern in failures:
+            with self.subTest(failure=failure):
+                opener = Mock()
+                opener.open.side_effect = failure
+                with (
+                    patch.object(usage, "_credentials", return_value=self.credentials),
+                    patch.object(usage, "build_opener", return_value=opener),
+                    self.assertRaisesRegex(usage.UsageUnavailable, pattern) as caught,
+                ):
+                    usage.claude_limits(self.directory)
+                self.assertNotIn("Keychain", str(caught.exception))
+                usage._cache.clear()
+
+    def test_background_keychain_timeout_and_override_guard_are_reported(self):
+        with (
+            patch.object(usage.sys, "platform", "darwin"),
+            patch.object(
+                usage.subprocess,
+                "run",
+                side_effect=usage.subprocess.TimeoutExpired(["security"], 10),
+            ),
+            self.assertRaisesRegex(usage.UsageUnavailable, "Keychain"),
+        ):
+            usage.claude_limits(self.directory)
+        with (
+            patch.object(
+                claude, "claude_env", side_effect=ValueError("Unset overrides")
+            ),
+            self.assertRaisesRegex(usage.UsageUnavailable, "Unset overrides"),
+        ):
+            usage.claude_limits(self.directory)
 
     def test_server_error_is_unavailable_without_claiming_logged_out(self):
         self.opener.open.side_effect = HTTPError(
@@ -390,9 +431,9 @@ class ClaudeUsageTests(unittest.TestCase):
     def test_keychain_access_request_reports_timeout_denial_and_bad_data(self):
         timeout = subprocess.TimeoutExpired(["security"], 120)
         cases = (
-            (timeout, "timed out"),
+            (timeout, "did not answer in time"),
             (subprocess.CompletedProcess([], 51, "", "denied"), "Allow Claude"),
-            (subprocess.CompletedProcess([], 0, "zz", ""), "could not be read"),
+            (subprocess.CompletedProcess([], 0, "zz", ""), "Sign in again"),
         )
         for outcome, pattern in cases:
             with self.subTest(pattern=pattern):

@@ -347,14 +347,16 @@ class TrayAppLifecycleTests(unittest.TestCase):
             app.work()
         request.assert_called_once_with(directory)
         snapshot.assert_called_once_with(include_usage=True)
-        app.publish.assert_called_once_with(fresh, "Keychain access granted", None)
+        app.publish.assert_called_once_with(fresh, "Keychain access OK", None)
 
     def test_work_keeps_keychain_retry_available_when_access_fails(self):
         app = make_app()
         app.publish = Mock()
         app.commands.put(tray.KEYCHAIN_COMMAND)
         app.commands.put(None)
-        message = "Keychain prompt timed out. Choose Allow Keychain access again."
+        message = (
+            "Keychain did not answer in time. Allow Claude profile access in Keychain."
+        )
         with (
             patch.object(
                 tray.claude_usage, "selected_profile", return_value=Path("/p/work")

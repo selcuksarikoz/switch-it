@@ -334,7 +334,7 @@ class TrayApp:
         if self.busy or self.stopping.is_set():
             return
         self.busy = True
-        self.message = "Choose Always Allow in the macOS Keychain prompt…"
+        self.message = "Waiting for Keychain (choose Always Allow)…"
         self.refresh_menu()
         self.commands.put(KEYCHAIN_COMMAND)
 
@@ -379,7 +379,7 @@ class TrayApp:
                             data, message, ("Keychain access not granted", message)
                         )
                         continue
-                    message = "Keychain access granted"
+                    message = "Keychain access OK"
                 elif provider:
                     handler = {
                         "codex": codex.run,

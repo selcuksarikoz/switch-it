@@ -1,5 +1,6 @@
 """Exercise the tray's visible information and nested account actions, no GUI."""
 
+import queue
 import tempfile
 import threading
 import unittest
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from switch_it_lib import tray
 from switch_it_lib.alarms import AlarmStore
 from switch_it_lib.tray import (
     TrayApp,
@@ -227,6 +229,53 @@ class TrayMenuTests(unittest.TestCase):
         self.assertEqual(self.app.sign_in.call_count, 2)
         self.assertEqual(self.app.sign_in.call_args_list[0].args, ("claude", "work"))
         self.assertEqual(self.app.sign_in.call_args_list[1].args, ("claude", "work"))
+
+    def test_keychain_message_is_clickable_in_main_menu_and_submenu(self):
+        self.app.allow_keychain = Mock()
+        self.app.data["claude"]["usage"] = {
+            "buckets": [],
+            "error": "Allow Claude profile access in Keychain to see usage.",
+        }
+        with patch.object(tray.sys, "platform", "darwin"):
+            items = [item for item in self.app.menu().items if isinstance(item, Item)]
+            status = next(
+                item for item in items if item.text == "Allow Keychain access…"
+            )
+            self.assertTrue(status.options["enabled"])
+            status.action(None, None)
+            provider = next(item for item in items if item.text == "Claude · work")
+            command = next(
+                item
+                for item in provider.action.items
+                if isinstance(item, Item) and item.text == "Allow Keychain access…"
+            )
+            command.action(None, None)
+            self.assertEqual(self.app.allow_keychain.call_count, 2)
+            self.app.busy = True
+            items = [item for item in self.app.menu().items if isinstance(item, Item)]
+            status = next(
+                item for item in items if item.text == "Allow Keychain access…"
+            )
+            self.assertFalse(status.options["enabled"])
+        with patch.object(tray.sys, "platform", "linux"):
+            items = [item for item in self.app.menu().items if isinstance(item, Item)]
+            status = next(
+                item for item in items if item.text == "Allow Keychain access"
+            )
+            self.assertIsNone(status.action)
+
+    def test_allow_keychain_queues_one_request_and_marks_busy(self):
+        app = object.__new__(TrayApp)
+        app.busy = False
+        app.stopping = threading.Event()
+        app.commands = queue.Queue()
+        app.refresh_menu = Mock()
+        app.allow_keychain()
+        app.allow_keychain()
+        self.assertTrue(app.busy)
+        self.assertIn("Always Allow", app.message)
+        self.assertEqual(app.commands.get_nowait(), tray.KEYCHAIN_COMMAND)
+        self.assertTrue(app.commands.empty())
 
     def test_antigravity_signin_uses_its_own_login_command(self):
         self.app.data["agy"]["usage"] = {

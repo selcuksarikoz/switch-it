@@ -375,6 +375,51 @@ class ClaudeUsageTests(unittest.TestCase):
                 usage.UsageUnavailable, "Keychain", usage._credentials, self.directory
             )
 
+    def test_keychain_access_request_waits_for_the_macos_prompt(self):
+        result = subprocess.CompletedProcess([], 0, json.dumps(self.credentials), "")
+        with (
+            patch.object(usage.sys, "platform", "darwin"),
+            patch.object(usage.subprocess, "run", return_value=result) as run,
+        ):
+            usage.request_keychain_access(self.directory)
+        self.assertEqual(
+            run.call_args.kwargs["timeout"], usage._KEYCHAIN_PROMPT_TIMEOUT
+        )
+        self.assertGreater(usage._KEYCHAIN_PROMPT_TIMEOUT, usage._KEYCHAIN_TIMEOUT)
+
+    def test_keychain_access_request_reports_timeout_denial_and_bad_data(self):
+        timeout = subprocess.TimeoutExpired(["security"], 120)
+        cases = (
+            (timeout, "timed out"),
+            (subprocess.CompletedProcess([], 51, "", "denied"), "Allow Claude"),
+            (subprocess.CompletedProcess([], 0, "zz", ""), "could not be read"),
+        )
+        for outcome, pattern in cases:
+            with self.subTest(pattern=pattern):
+                run = (
+                    {"side_effect": outcome}
+                    if isinstance(outcome, BaseException)
+                    else {"return_value": outcome}
+                )
+                with (
+                    patch.object(usage.sys, "platform", "darwin"),
+                    patch.object(usage.subprocess, "run", **run),
+                ):
+                    self.assertRaisesRegex(
+                        usage.UsageUnavailable,
+                        pattern,
+                        usage.request_keychain_access,
+                        self.directory,
+                    )
+
+    def test_keychain_access_request_is_a_no_op_off_macos(self):
+        with (
+            patch.object(usage.sys, "platform", "linux"),
+            patch.object(usage.subprocess, "run") as run,
+        ):
+            usage.request_keychain_access(self.directory)
+        run.assert_not_called()
+
     def test_macos_keychain_accepts_hex_encoded_json(self):
         encoded = json.dumps(self.credentials).encode().hex()
         result = subprocess.CompletedProcess([], 0, encoded, "")

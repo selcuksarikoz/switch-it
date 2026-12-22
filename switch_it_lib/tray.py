@@ -12,13 +12,15 @@ import threading
 from importlib.resources import files
 from pathlib import Path
 
-from . import agy, claude, codex
+from . import agy, claude, claude_usage, codex
 from .alarms import AlarmStore
 from .common import validate_name
 from .constants import ALARM_THRESHOLDS, PROVIDER_LABELS
 from .desktop import quota_lines, snapshot, window_label
 from .ui import ArgumentParser, notice
 
+# Worker command that asks macOS for Claude Keychain access, then refreshes.
+KEYCHAIN_COMMAND = ("claude-keychain", None)
 TRAY_DEPENDENCIES = ("pystray==0.19.5", "pillow>=10,<13")
 CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
 LINUX_TERMINALS = (
@@ -86,6 +88,14 @@ def _usage_status(provider, state):
     if "changed" in lower:
         return "Account changed · refresh"
     return "Usage unavailable"
+
+
+def _needs_keychain(provider, state):
+    """Claude usage failed because macOS Keychain access was denied or timed out."""
+    if provider != "claude" or sys.platform != "darwin":
+        return False
+    error = state["usage"]["error"] or ""
+    return not _needs_sign_in(error) and "keychain" in error.lower()
 
 
 def _sign_in_profile(provider, state):
@@ -320,6 +330,14 @@ class TrayApp:
         self.refresh_menu()
         self.commands.put((provider, name))
 
+    def allow_keychain(self):
+        if self.busy or self.stopping.is_set():
+            return
+        self.busy = True
+        self.message = "Choose Always Allow in the macOS Keychain prompt…"
+        self.refresh_menu()
+        self.commands.put(KEYCHAIN_COMMAND)
+
     def sign_in(self, provider, name):
         try:
             _open_login(provider, name)
@@ -345,7 +363,24 @@ class TrayApp:
             notification = None
             switched = False
             try:
-                if provider:
+                if command == KEYCHAIN_COMMAND:
+                    provider = None
+                    try:
+                        directory = claude_usage.selected_profile()
+                        if directory is None:
+                            raise ValueError("Select a Claude profile first.")
+                        claude_usage.request_keychain_access(directory)
+                    except (ValueError, OSError) as error:
+                        message = _label(error)
+                        data = snapshot()
+                        # Keep the clickable Keychain entry for another try.
+                        data["claude"]["usage"] = {"buckets": [], "error": message}
+                        self.publish(
+                            data, message, ("Keychain access not granted", message)
+                        )
+                        continue
+                    message = "Keychain access granted"
+                elif provider:
                     handler = {
                         "codex": codex.run,
                         "claude": claude.run,
@@ -378,6 +413,9 @@ class TrayApp:
 
             return launch
 
+        def keychain_action(icon, menu_item):
+            self.allow_keychain()
+
         def alarm_action(provider, account, threshold):
             def toggle(icon, menu_item):
                 self.toggle_alarm(provider, account, threshold)
@@ -389,6 +427,7 @@ class TrayApp:
             state = self.data[provider]
             selected = _selected_account(state)
             login_name = _sign_in_profile(provider, state)
+            keychain = _needs_keychain(provider, state)
             if entries:
                 entries.append(menu.SEPARATOR)
             accounts = []
@@ -429,6 +468,14 @@ class TrayApp:
                             enabled=not self.busy,
                         )
                     )
+                elif keychain:
+                    accounts.append(
+                        item(
+                            "Allow Keychain access…",
+                            keychain_action,
+                            enabled=not self.busy,
+                        )
+                    )
                 else:
                     accounts.append(
                         item(
@@ -462,6 +509,14 @@ class TrayApp:
                             enabled=not self.busy,
                         )
                     )
+                elif keychain:
+                    entries.append(
+                        item(
+                            _label(f"{line}…"),
+                            keychain_action,
+                            enabled=not self.busy,
+                        )
+                    )
                 else:
                     entries.append(item(_label(line), None, enabled=False))
         alarm_groups = []
@@ -479,8 +534,7 @@ class TrayApp:
                                 _label(f"Alert at ≤ {threshold:g}%"),
                                 alarm_action(provider, selected, threshold),
                                 # pystray requires a callable, not a bool.
-                                checked=lambda menu_item, on=threshold
-                                in active: on,
+                                checked=lambda menu_item, on=threshold in active: on,
                             )
                             for threshold in ALARM_THRESHOLDS
                         ]

@@ -53,7 +53,12 @@ def selected_profile():
     return directory
 
 
-def _credentials(directory):
+_KEYCHAIN_TIMEOUT = 10
+# Long enough to read and answer the macOS "allow access" prompt.
+_KEYCHAIN_PROMPT_TIMEOUT = 120
+
+
+def _credentials(directory, timeout=_KEYCHAIN_TIMEOUT):
     if sys.platform == "darwin":
         # Match CLAUDE_CONFIG_DIR passed by claude_env; never fall back to the
         # default service, which could belong to an entirely different account.
@@ -69,7 +74,7 @@ def _credentials(directory):
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=timeout,
             check=False,
         )
         if result.returncode == 0:
@@ -89,6 +94,28 @@ def _credentials(directory):
             f"Run switch_it claude login {directory.name}."
         )
     return json.loads(path.read_text())
+
+
+def request_keychain_access(directory):
+    """Read the profile's Keychain item in the foreground so macOS can ask.
+
+    Background refreshes give up quickly; this waits for the user to answer
+    the system prompt. Choosing "Always Allow" keeps later refreshes silent.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        _credentials(directory, timeout=_KEYCHAIN_PROMPT_TIMEOUT)
+    except UsageUnavailable:
+        raise
+    except subprocess.TimeoutExpired:
+        raise UsageUnavailable(
+            "Keychain prompt timed out. Choose Allow Keychain access again."
+        ) from None
+    except (OSError, ValueError, UnicodeError):
+        raise UsageUnavailable(
+            "Claude credentials in Keychain could not be read."
+        ) from None
 
 
 def normalize_limits(data, plan=None):

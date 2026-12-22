@@ -230,13 +230,36 @@ class AlarmStoreTests(unittest.TestCase):
         reloaded = AlarmStore(self.path)
         self.assertEqual(reloaded.check({"codex": low}), [])
 
-        new_cycle = state(windows=[window(remaining=20, resets_at=200)])
+        new_cycle = state(windows=[window(remaining=20, resets_at=100 + 18000)])
         self.assertEqual(len(self.store.check({"codex": new_cycle})), 1)
 
-        recovered = state(windows=[window(remaining=80, resets_at=200)])
+        recovered = state(windows=[window(remaining=80, resets_at=100 + 18000)])
         self.assertEqual(self.store.check({"codex": recovered}), [])
         self.assertEqual(self.store.fired, {})
         self.assertEqual(len(self.store.check({"codex": new_cycle})), 1)
+
+    def test_check_ignores_reset_time_jitter_at_zero_quota(self):
+        # Providers report the same reset a second apart on each refresh.
+        self.store.toggle("codex", "work", 10)
+        reset = 1797974425
+        exhausted = state(windows=[window(remaining=0, resets_at=reset)])
+        self.assertEqual(len(self.store.check({"codex": exhausted})), 1)
+        for drift in (1, -1, 2, 1, 0):
+            jittered = state(windows=[window(remaining=0, resets_at=reset + drift)])
+            self.assertEqual(self.store.check({"codex": jittered}), [])
+        reloaded = AlarmStore(self.path)
+        jittered = state(windows=[window(remaining=0, resets_at=reset + 1)])
+        self.assertEqual(reloaded.check({"codex": jittered}), [])
+
+    def test_check_keeps_quiet_when_reset_time_disappears_or_is_invalid(self):
+        self.store.toggle("codex", "work", 10)
+        exhausted = state(windows=[window(remaining=0, resets_at=1797974425)])
+        self.assertEqual(len(self.store.check({"codex": exhausted})), 1)
+        for reset in (None, True, float("nan")):
+            unknown = state(windows=[window(remaining=0, resets_at=reset)])
+            self.assertEqual(self.store.check({"codex": unknown}), [])
+        self.store.fired = {key: "corrupt" for key in self.store.fired}
+        self.assertEqual(len(self.store.check({"codex": exhausted})), 1)
 
     def test_check_handles_unknown_reset_times_and_prunes_stale_keys(self):
         self.store.toggle("codex", "work", 25)

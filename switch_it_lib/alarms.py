@@ -23,6 +23,9 @@ ALARMS_PATH = (
     / ALARMS_FILE
 )
 _KEY_SEPARATOR = "\x1f"
+# Providers report reset times that drift by a second or so between refreshes;
+# a genuinely new quota cycle moves the reset by hours.
+_RESET_TOLERANCE_SECONDS = 3600
 
 
 def _normalize_threshold(value):
@@ -67,6 +70,17 @@ def _window_name(provider, bucket, window):
     if name and name.lower() != "codex":
         return f"{name} {label}"
     return label
+
+
+def _same_cycle(previous, reset):
+    """Whether a stored reset time and a fresh one describe the same cycle."""
+    if previous is None or reset is None:
+        # Without both reset times the cycle cannot be told apart; stay quiet
+        # until the quota climbs back above the threshold.
+        return True
+    if isinstance(previous, bool) or not isinstance(previous, (int, float)):
+        return False
+    return abs(reset - previous) < _RESET_TOLERANCE_SECONDS
 
 
 def _format_alert(provider, account, threshold, windows):
@@ -221,7 +235,13 @@ class AlarmStore:
                             changed = True
                         continue
                     reset = window.get("resets_at")
-                    if key in self.fired and self.fired[key] == reset:
+                    if (
+                        isinstance(reset, bool)
+                        or not isinstance(reset, (int, float))
+                        or not math.isfinite(reset)
+                    ):
+                        reset = None
+                    if key in self.fired and _same_cycle(self.fired[key], reset):
                         continue
                     self.fired[key] = reset
                     changed = True

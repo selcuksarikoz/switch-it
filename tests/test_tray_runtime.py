@@ -332,6 +332,46 @@ class TrayAppLifecycleTests(unittest.TestCase):
             ("Account switched", "Claude · personal is now active."),
         )
 
+    def test_work_requests_keychain_access_then_refreshes_usage(self):
+        app = make_app()
+        app.publish = Mock()
+        app.commands.put(tray.KEYCHAIN_COMMAND)
+        app.commands.put(None)
+        fresh = sample_data()
+        directory = Path("/profiles/work")
+        with (
+            patch.object(tray.claude_usage, "selected_profile", return_value=directory),
+            patch.object(tray.claude_usage, "request_keychain_access") as request,
+            patch.object(tray, "snapshot", return_value=fresh) as snapshot,
+        ):
+            app.work()
+        request.assert_called_once_with(directory)
+        snapshot.assert_called_once_with(include_usage=True)
+        app.publish.assert_called_once_with(fresh, "Keychain access granted", None)
+
+    def test_work_keeps_keychain_retry_available_when_access_fails(self):
+        app = make_app()
+        app.publish = Mock()
+        app.commands.put(tray.KEYCHAIN_COMMAND)
+        app.commands.put(None)
+        message = "Keychain prompt timed out. Choose Allow Keychain access again."
+        with (
+            patch.object(
+                tray.claude_usage, "selected_profile", return_value=Path("/p/work")
+            ),
+            patch.object(
+                tray.claude_usage,
+                "request_keychain_access",
+                side_effect=tray.claude_usage.UsageUnavailable(message),
+            ),
+            patch.object(tray, "snapshot", side_effect=lambda: sample_data()),
+        ):
+            app.work()
+        data, published, notification = app.publish.call_args.args
+        self.assertEqual(published, message)
+        self.assertEqual(notification, ("Keychain access not granted", message))
+        self.assertEqual(data["claude"]["usage"], {"buckets": [], "error": message})
+
     def test_publish_sends_switch_notification_before_alarm_notifications(self):
         app = make_app()
         app.alarms.check = Mock(

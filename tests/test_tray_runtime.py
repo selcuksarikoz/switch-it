@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from switch_it_lib import bundle, tray
+from switch_it_lib.alarms import AlarmStore
 
 
 class Item:
@@ -37,9 +38,13 @@ class FakeIcon:
         self.stopped = False
         self.run_error = None
         self.setup = None
+        self.notifications = []
 
     def update_menu(self):
         self.updated += 1
+
+    def notify(self, message, title=None):
+        self.notifications.append((message, title))
 
     def stop(self):
         self.stopped = True
@@ -101,6 +106,7 @@ def make_app(data=None):
     app.commands = queue.Queue()
     app.interval = 120
     app.worker = None
+    app.alarms = AlarmStore(Path(os.devnull))
     app.icon = FakeIcon("switch-it", "image", "switch-it", menu=app.menu())
     app.on_ui = lambda callback: callback()
     return app
@@ -150,11 +156,16 @@ class TrayAppLifecycleTests(unittest.TestCase):
     def test_init_builds_icon_and_initial_menu(self):
         data = sample_data()
         api = SimpleNamespace(MenuItem=Item, Menu=Menu)
+        alarms = Mock()
+        alarms.thresholds.return_value = set()
         with (
             patch.object(tray, "_icon_class", return_value=FakeIcon),
             patch.object(tray, "snapshot", return_value=data),
+            patch.object(tray, "AlarmStore", return_value=alarms) as factory,
         ):
             app = tray.TrayApp(api, "IMAGE", 90)
+        factory.assert_called_once_with()
+        self.assertIs(app.alarms, alarms)
         self.assertEqual(app.interval, 90)
         self.assertIs(app.data, data)
         self.assertEqual(app.message, "Ready")
@@ -266,7 +277,7 @@ class TrayAppLifecycleTests(unittest.TestCase):
         with patch.object(tray, "snapshot", return_value=fresh) as snapshot:
             app.work()
         snapshot.assert_called_once_with(include_usage=True)
-        app.publish.assert_called_once_with(fresh, "Updated")
+        app.publish.assert_called_once_with(fresh, "Updated", None)
 
         for provider, handler_attribute, failure, expected in (
             (
@@ -297,7 +308,56 @@ class TrayAppLifecycleTests(unittest.TestCase):
                 ):
                     app.work()
                 snapshot.assert_called_once_with()
-                app.publish.assert_called_once_with(fallback, expected)
+                app.publish.assert_called_once_with(
+                    fallback,
+                    expected,
+                    ("Could not switch account", expected),
+                )
+
+    def test_work_announces_successful_switch(self):
+        app = make_app()
+        app.publish = Mock()
+        app.commands.put(("claude", "personal"))
+        app.commands.put(None)
+        fresh = sample_data()
+        with (
+            patch.object(tray.claude, "run", return_value=0) as switch,
+            patch.object(tray, "snapshot", return_value=fresh),
+        ):
+            app.work()
+        switch.assert_called_once_with(["use", "personal", "--no-start"])
+        app.publish.assert_called_once_with(
+            fresh,
+            "Selected Claude: personal",
+            ("Account switched", "Claude · personal is now active."),
+        )
+
+    def test_publish_sends_switch_notification_before_alarm_notifications(self):
+        app = make_app()
+        app.alarms.check = Mock(
+            return_value=[("Quota alert · Codex · work", "5h 8% left")]
+        )
+        app.publish(
+            sample_data(),
+            "Selected Codex: work",
+            ("Account switched", "Codex · work is now active."),
+        )
+        self.assertEqual(
+            app.icon.notifications,
+            [
+                ("Codex · work is now active.", "Account switched"),
+                ("5h 8% left", "Quota alert · Codex · work"),
+            ],
+        )
+
+    def test_notify_tolerates_missing_or_failing_native_notifications(self):
+        app = make_app()
+        app.icon = SimpleNamespace()
+        app.notify("Title", "Message")
+        app.icon = SimpleNamespace(notify=Mock(side_effect=RuntimeError("nope")))
+        app.notify("Title", "Message")
+        app.icon.notify.assert_called_once_with("Message", "Title")
+        self.assertEqual(app.notification_error, "nope")
 
     def test_quit_stops_worker_and_icon(self):
         app = make_app()

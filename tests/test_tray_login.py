@@ -316,6 +316,7 @@ class TraySignInTests(unittest.TestCase):
         }
         app.message = "Ready"
         app.busy = False
+        app.alarms = tray.AlarmStore(Path(os.devnull))
 
         class FakeMenu:
             SEPARATOR = object()
@@ -329,7 +330,7 @@ class TraySignInTests(unittest.TestCase):
             ),
             Menu=FakeMenu,
         )
-        app.icon = SimpleNamespace(menu=None, update_menu=Mock())
+        app.icon = SimpleNamespace(menu=None, notify=Mock(), update_menu=Mock())
         return app
 
     def test_sign_in_launches_profile_and_clears_previous_error(self):
@@ -349,6 +350,9 @@ class TraySignInTests(unittest.TestCase):
                 with patch.object(tray, "_open_login", side_effect=error):
                     app.sign_in("claude", "work")
                 self.assertEqual(app.message, str(error))
+                app.icon.notify.assert_called_once_with(
+                    str(error), "Could not open sign-in"
+                )
                 app.icon.update_menu.assert_called_once_with()
                 texts = [
                     item.text for item in app.icon.menu.items if hasattr(item, "text")

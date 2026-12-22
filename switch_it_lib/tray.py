@@ -13,8 +13,9 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import agy, claude, codex
+from .alarms import AlarmStore
 from .common import validate_name
-from .constants import PROVIDER_LABELS
+from .constants import ALARM_THRESHOLDS, PROVIDER_LABELS
 from .desktop import quota_lines, snapshot, window_label
 from .ui import ArgumentParser, notice
 
@@ -249,6 +250,7 @@ class TrayApp:
         self.api = pystray
         self.interval = interval
         self.data = snapshot()
+        self.alarms = AlarmStore()
         self.message = "Ready"
         self.busy = False
         self.commands = queue.Queue()
@@ -265,7 +267,36 @@ class TrayApp:
         else:
             callback()
 
-    def publish(self, data, message):
+    def refresh_menu(self):
+        self.icon.menu = self.menu()
+        self.icon.update_menu()
+
+    def notify(self, title, message):
+        send = getattr(self.icon, "notify", None)
+        if not send:
+            return
+        try:
+            send(message, title)
+        except Exception as error:  # noqa: BLE001
+            # Notification backends are best-effort; the menu still shows state.
+            self.notification_error = _label(error)
+
+    def check_alarms(self):
+        for title, message in self.alarms.check(self.data):
+            self.notify(title, message)
+
+    def toggle_alarm(self, provider, account, threshold):
+        try:
+            self.alarms.toggle(provider, account, threshold)
+        except (OSError, ValueError) as error:
+            self.message = _label(error)
+            self.refresh_menu()
+            self.notify("Alarm not saved", self.message)
+            return
+        self.refresh_menu()
+        self.check_alarms()
+
+    def publish(self, data, message, notification=None):
         def apply():
             if self.stopping.is_set():
                 return
@@ -274,8 +305,10 @@ class TrayApp:
             self.icon.title = "switch-it" + (
                 f" · {selected_name}" if selected_name else ""
             )
-            self.icon.menu = self.menu()
-            self.icon.update_menu()
+            self.refresh_menu()
+            if notification:
+                self.notify(*notification)
+            self.check_alarms()
 
         self.on_ui(apply)
 
@@ -284,8 +317,7 @@ class TrayApp:
             return
         self.busy = True
         self.message = f"Switching to {name}…" if name else "Refreshing…"
-        self.icon.menu = self.menu()
-        self.icon.update_menu()
+        self.refresh_menu()
         self.commands.put((provider, name))
 
     def sign_in(self, provider, name):
@@ -293,10 +325,11 @@ class TrayApp:
             _open_login(provider, name)
         except (OSError, ValueError) as error:
             self.message = _label(error)
+            self.refresh_menu()
+            self.notify("Could not open sign-in", self.message)
         else:
             self.message = "Ready"
-        self.icon.menu = self.menu()
-        self.icon.update_menu()
+            self.refresh_menu()
 
     def work(self):
         while not self.stopping.is_set():
@@ -309,6 +342,8 @@ class TrayApp:
                 return
             provider, name = command
             message = "Updated"
+            notification = None
+            switched = False
             try:
                 if provider:
                     handler = {
@@ -319,13 +354,20 @@ class TrayApp:
                     code = handler(["use", name, "--no-start"])
                     if code:
                         raise ValueError("Switch failed. Refresh and retry.")
+                    switched = True
                     message = f"Selected {PROVIDER_LABELS[provider]}: {name}"
+                    notification = (
+                        "Account switched",
+                        f"{PROVIDER_LABELS[provider]} · {name} is now active.",
+                    )
                 data = snapshot(include_usage=True)
             except (ValueError, OSError) as error:
                 # Only our local, human-readable validation errors reach the UI.
                 message = _label(error)
+                if provider and not switched:
+                    notification = ("Could not switch account", message)
                 data = snapshot()
-            self.publish(data, message)
+            self.publish(data, message, notification)
 
     def menu(self):
         item, menu = self.api.MenuItem, self.api.Menu
@@ -335,6 +377,12 @@ class TrayApp:
                 self.sign_in(provider, name)
 
             return launch
+
+        def alarm_action(provider, account, threshold):
+            def toggle(icon, menu_item):
+                self.toggle_alarm(provider, account, threshold)
+
+            return toggle
 
         entries = []
         for provider in ("codex", "claude", "agy"):
@@ -416,6 +464,30 @@ class TrayApp:
                     )
                 else:
                     entries.append(item(_label(line), None, enabled=False))
+        alarm_groups = []
+        for provider in ("codex", "claude", "agy"):
+            selected = _selected_account(self.data[provider])
+            if not selected:
+                continue
+            active = self.alarms.thresholds(provider, selected)
+            alarm_groups.append(
+                item(
+                    _label(f"{PROVIDER_LABELS[provider]} · {selected}"),
+                    menu(
+                        *[
+                            item(
+                                _label(f"Alert at ≤ {threshold:g}%"),
+                                alarm_action(provider, selected, threshold),
+                                checked=threshold in active,
+                            )
+                            for threshold in ALARM_THRESHOLDS
+                        ]
+                    ),
+                )
+            )
+        if not alarm_groups:
+            alarm_groups.append(item("Select an account first", None, enabled=False))
+        entries.extend([menu.SEPARATOR, item("Alarms", menu(*alarm_groups))])
         if (
             not self.busy
             and self.message not in ("Ready", "Updated")

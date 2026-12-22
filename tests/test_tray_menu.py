@@ -1,9 +1,13 @@
 """Exercise the tray's visible information and nested account actions, no GUI."""
 
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
+from switch_it_lib.alarms import AlarmStore
 from switch_it_lib.tray import (
     TrayApp,
     _quota_summary,
@@ -55,6 +59,16 @@ class TrayMenuTests(unittest.TestCase):
         self.app.message = "Updated"
         self.app.request = Mock()
         self.app.sign_in = Mock()
+        self.app.stopping = threading.Event()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.app.alarms = AlarmStore(Path(temporary.name) / "alarms.json")
+        self.app.icon = SimpleNamespace(
+            menu=None,
+            title="switch-it",
+            notify=Mock(),
+            update_menu=Mock(),
+        )
         self.app.data = {
             provider: {
                 "accounts": [
@@ -112,6 +126,7 @@ class TrayMenuTests(unittest.TestCase):
                 "Antigravity · work",
                 "Gemini · 5h 100% left · Week 61.2% left",
                 "Claude/GPT · 5h 100% left · Week 50% left",
+                "Alarms",
                 "Refresh",
                 "Quit",
             ],
@@ -281,6 +296,96 @@ class TrayMenuTests(unittest.TestCase):
             self.app.message,
             [item.text for item in self.app.menu().items if isinstance(item, Item)],
         )
+
+    def test_alarm_menu_toggles_thresholds_for_selected_accounts(self):
+        alarms = next(
+            item
+            for item in self.app.menu().items
+            if isinstance(item, Item) and item.text == "Alarms"
+        )
+        groups = [item for item in alarms.action.items if isinstance(item, Item)]
+        self.assertEqual(
+            [group.text for group in groups],
+            ["Codex · work", "Claude · work", "Antigravity · work"],
+        )
+        choices = [item for item in groups[0].action.items if isinstance(item, Item)]
+        self.assertEqual(
+            [choice.text for choice in choices],
+            [
+                "Alert at ≤ 50%",
+                "Alert at ≤ 25%",
+                "Alert at ≤ 10%",
+                "Alert at ≤ 5%",
+            ],
+        )
+        self.assertTrue(all(not choice.options["checked"] for choice in choices))
+
+        choices[1].action(None, None)
+        self.assertEqual(self.app.alarms.thresholds("codex", "work"), {25})
+        self.app.icon.update_menu.assert_called_once()
+        refreshed = next(
+            item
+            for item in self.app.menu().items
+            if isinstance(item, Item) and item.text == "Alarms"
+        )
+        codex = next(
+            item
+            for item in refreshed.action.items
+            if isinstance(item, Item) and item.text == "Codex · work"
+        )
+        codex_choices = [item for item in codex.action.items if isinstance(item, Item)]
+        self.assertEqual(
+            [choice.options["checked"] for choice in codex_choices],
+            [False, True, False, False],
+        )
+        codex_choices[1].action(None, None)
+        self.assertEqual(self.app.alarms.thresholds("codex", "work"), set())
+
+    def test_alarm_menu_asks_for_selected_account_first(self):
+        for provider in ("codex", "claude", "agy"):
+            for row in self.app.data[provider]["accounts"]:
+                row["selected"] = False
+        alarms = next(
+            item
+            for item in self.app.menu().items
+            if isinstance(item, Item) and item.text == "Alarms"
+        )
+        children = [item for item in alarms.action.items if isinstance(item, Item)]
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].text, "Select an account first")
+        self.assertFalse(children[0].options["enabled"])
+
+    def test_alarm_toggle_shows_notification_when_current_quota_is_low(self):
+        self.app.data["codex"]["usage"]["buckets"] = [
+            {
+                "name": "codex",
+                "plan": None,
+                "credits": None,
+                "windows": [
+                    {
+                        "window": "primary",
+                        "duration_minutes": 300,
+                        "remaining_percent": 8,
+                        "resets_at": None,
+                    }
+                ],
+            }
+        ]
+        self.app.toggle_alarm("codex", "work", 10)
+        self.assertEqual(
+            self.app.icon.notify.call_args,
+            call(
+                "5h 8% left (alarm threshold: 10%)",
+                "Quota alert · Codex · work",
+            ),
+        )
+
+    def test_alarm_toggle_reports_save_failure_without_crashing(self):
+        with patch.object(self.app.alarms, "toggle", side_effect=OSError("disk full")):
+            self.app.toggle_alarm("codex", "work", 25)
+        self.assertEqual(self.app.message, "disk full")
+        self.app.icon.notify.assert_called_once_with("disk full", "Alarm not saved")
+        self.app.icon.update_menu.assert_called_once()
 
     def test_quota_summary_marks_only_ten_percent_or_less(self):
         self.app.data["codex"]["usage"]["buckets"] = [

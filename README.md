@@ -219,8 +219,11 @@ The app stays in the system tray (Windows/Linux) or menu bar (macOS). On macOS i
 - Each provider and its selected account, followed by a short quota summary: `5h 68% left · Week 79% left`. Remaining quotas of 10% or less get a `⚠` warning marker.
 - Separate Gemini and Claude/GPT quota summaries for Antigravity.
 - Account switching, email addresses, exact reset times and extra model limits inside each provider's submenu.
+- An **Alarms** submenu for each active account. Enable alerts at 50%, 25%, 10% or 5% remaining, or toggle them off again. Alarm settings are saved in `alarms.json` in switch-it's data folder (`~/.local/share/switch-it` on macOS/Linux, `%LOCALAPPDATA%\switch-it` on Windows; `XDG_DATA_HOME` overrides the base directory).
 - Clickable sign-in items for Claude and Antigravity profiles whose saved login needs renewal. Clicking one opens a terminal window and runs the matching `switch_it ... login NAME` command; the provider submenu shows the exact command.
 - Refresh and Quit. Routine status messages, plan labels and timestamps stay out of the tray menu.
+
+The tray sends a desktop notification when a selected account's remaining quota reaches or falls below an enabled alarm threshold. Each window notifies once per reset cycle (or until quota recovers above the threshold when no reset time is available). Switching accounts also sends a notification with the success message or the switch error; sign-in launch errors and alarm-save errors are reported the same way. If the desktop notification backend is unavailable, the menu still keeps the latest error message.
 
 Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds). Complete plan and credit information remains available through `switch_it status --usage`.
 
@@ -377,6 +380,7 @@ switch_it_lib/
   common.py               # Name validation and atomic JSON writes
   ui.py                   # Shared tables, colors and arrow-key menus
   tray.py                 # Optional system tray app and dependency bootstrap
+  alarms.py               # Persisted quota alarms and notification text
   desktop.py              # Public account snapshots and status command
   usage.py                # Codex app-server quota reader
   claude_usage.py         # Profile-scoped Claude quota reader and request cache
@@ -391,6 +395,7 @@ tests/
   test_tray_menu.py       # Tray menu structure, quota summaries and sign-in actions
   test_tray_login.py      # Cross-platform terminal launch for profile sign-in
   test_tray_runtime.py    # Tray lifecycle, image loading and CLI entry behavior
+  test_alarms.py          # Alarm persistence, deduplication and notification text
   test_claude_usage.py    # Claude quota, profile isolation, redaction and backoff
   test_agy_usage.py       # Real CLI response schema, fractions and error handling
   test_tray_gui.py        # Opt-in native macOS menu smoke test, with fake accounts
@@ -403,11 +408,11 @@ Run tests:
 uv run --python '>=3.11' python -m unittest discover -s tests -v
 ```
 
-Tray tests keep `switch_it_lib/tray.py` at 100% line coverage:
+Tray tests keep `switch_it_lib/tray.py` and `switch_it_lib/alarms.py` at 100% line coverage:
 
 ```sh
 uv run --no-project --with coverage python -m coverage run --source=switch_it_lib -m unittest discover -s tests
-uv run --no-project --with coverage python -m coverage report -m switch_it_lib/tray.py
+uv run --no-project --with coverage python -m coverage report -m switch_it_lib/tray.py switch_it_lib/alarms.py
 ```
 
 Tests do not log in to real accounts or modify your real credentials. The suite uses POSIX shebang fake CLIs and PTY-based menu tests; on Windows those PTY and lock tests are skipped, so the automated suite is mainly intended for macOS/Linux.

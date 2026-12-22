@@ -301,6 +301,9 @@ class DesktopTests(unittest.TestCase):
         app.message = "Ready"
         app.stopping = threading.Event()
         app.commands = queue.Queue()
+        from switch_it_lib.alarms import AlarmStore
+
+        app.alarms = AlarmStore(Path(os.devnull))
         app.data = {
             "codex": {
                 "accounts": [],
@@ -341,7 +344,9 @@ class DesktopTests(unittest.TestCase):
         app.commands.put(("agy", "work"))
         app.commands.put(None)
         published = {}
-        app.publish = lambda data, message: published.update(data=data, message=message)
+        app.publish = lambda data, message, notification=None: published.update(
+            data=data, message=message, notification=notification
+        )
         with (
             patch.object(tray.agy, "run", return_value=0) as switch,
             patch.object(tray, "snapshot", return_value=app.data),

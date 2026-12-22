@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -50,11 +51,17 @@ class TrayGuiTests(unittest.TestCase):
         switched["codex"]["accounts"][0]["selected"] = False
         switched["codex"]["accounts"][1]["selected"] = True
         switched["codex"]["current"] = "personal@example.test"
+        from switch_it_lib.alarms import AlarmStore
+
         with (
             patch(
                 "switch_it_lib.tray.snapshot", side_effect=[data, data, switched]
             ) as refresh,
             patch("switch_it_lib.tray.codex.run", return_value=0) as switch,
+            patch(
+                "switch_it_lib.tray.AlarmStore",
+                return_value=AlarmStore(Path(os.devnull)),
+            ),
         ):
             app = TrayApp(pystray, _image(), 120)
 

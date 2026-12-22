@@ -69,6 +69,10 @@ AGY_KEYCHAIN_TIMEOUT = 15
 NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 NAME_MAX_LENGTH = 64
 
+# Quota alarms
+ALARMS_FILE = "alarms.json"
+ALARM_THRESHOLDS = (50, 25, 10, 5)
+
 # File permissions
 DIR_MODE = 0o700
 FILE_MODE = 0o600

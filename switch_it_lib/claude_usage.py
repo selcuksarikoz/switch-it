@@ -1,8 +1,9 @@
 """Read the selected Claude profile's quota without running a model turn.
 
 The OAuth usage endpoint is an internal Claude Code endpoint, so failures are
-reported as unavailable. Credentials stay in memory and are never refreshed or
-written by switch-it.
+reported as unavailable. Credentials stay in memory. When a short-lived access
+token has expired, Claude Code is asked to renew its own login before the
+profile is read again; switch-it never refreshes or writes tokens itself.
 """
 
 import hashlib
@@ -28,6 +29,7 @@ class UsageUnavailable(ValueError):
 
 _cache = {}
 _CACHE_SECONDS = 300
+_REFRESH_SKEW_SECONDS = 60
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -138,6 +140,41 @@ def normalize_limits(data, plan=None):
     return buckets
 
 
+def _oauth_token(credentials, directory):
+    oauth = credentials.get("claudeAiOauth") if isinstance(credentials, dict) else None
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise UsageUnavailable(
+            f"Claude profile {directory.name!r} needs sign-in. "
+            f"Run switch_it claude login {directory.name}."
+        )
+    return oauth, token
+
+
+def _token_expires_soon(oauth):
+    expires = oauth.get("expiresAt")
+    return (
+        isinstance(expires, (int, float))
+        and expires / 1000 <= time.time() + _REFRESH_SKEW_SECONDS
+    )
+
+
+def _renewed_oauth(directory):
+    # Claude manages its own refresh token and credential storage. Running the
+    # status command renews an expired access token, or clears a dead login,
+    # without switch-it writing to Keychain or credential files.
+    try:
+        claude.claude_status(directory)
+    except (OSError, ValueError):
+        pass
+    oauth, token = _oauth_token(_credentials(directory), directory)
+    if _token_expires_soon(oauth):
+        raise UsageUnavailable(
+            "Claude usage unavailable. Check login, Keychain access and connection."
+        )
+    return oauth, token
+
+
 def _retry_seconds(value):
     try:
         seconds = float(value)
@@ -157,22 +194,10 @@ def claude_limits(directory, timeout=15):
     try:
         # Honor the same authentication-override guard as profile switching.
         claude.claude_env(directory)
-        credentials = _credentials(directory)
-        oauth = (
-            credentials.get("claudeAiOauth") if isinstance(credentials, dict) else None
-        )
-        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
-        if not isinstance(token, str) or not token.strip():
-            raise UsageUnavailable(
-                f"Claude profile {directory.name!r} needs sign-in. "
-                f"Run switch_it claude login {directory.name}."
-            )
-        expires = oauth.get("expiresAt")
-        if isinstance(expires, (int, float)) and expires / 1000 <= time.time():
-            raise UsageUnavailable(
-                f"Claude profile {directory.name!r} login expired. "
-                f"Run switch_it claude login {directory.name}."
-            )
+        oauth, token = _oauth_token(_credentials(directory), directory)
+        if _token_expires_soon(oauth):
+            # Access tokens are short-lived; an expired one is not a logout.
+            oauth, token = _renewed_oauth(directory)
         identity = (str(directory), hashlib.sha256(token.encode()).hexdigest())
         now = time.monotonic()
         cached = _cache.get(identity)

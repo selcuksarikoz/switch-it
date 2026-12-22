@@ -216,22 +216,23 @@ uv run switch_it.py tray
 
 The app stays in the system tray (Windows/Linux) or menu bar (macOS). On macOS it stays out of the Dock and Cmd-Tab, whether opened from Finder or the CLI. The app has a mint-and-white switch icon; its menu bar symbol adapts to light and dark mode. Click the switch icon (right-click on Windows) to see:
 
-- Each provider and its selected account, followed by a short quota summary: `5h 68% · Week 79% left`.
+- Each provider and its selected account, followed by a short quota summary: `5h 68% left · Week 79% left`. Remaining quotas of 10% or less get a `⚠` warning marker.
 - Separate Gemini and Claude/GPT quota summaries for Antigravity.
 - Account switching, email addresses, exact reset times and extra model limits inside each provider's submenu.
+- Clickable sign-in items for Claude and Antigravity profiles whose saved login needs renewal. Clicking one opens a terminal window and runs the matching `switch_it ... login NAME` command; the provider submenu shows the exact command.
 - Refresh and Quit. Routine status messages, plan labels and timestamps stay out of the tray menu.
 
 Automatic refresh runs every two minutes; use `--interval 60` to change it (minimum 30 seconds). Complete plan and credit information remains available through `switch_it status --usage`.
 
-Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Antigravity selection changes its CLI credential store like `switch_it agy use`. Adding accounts and logging in still happen through the CLI.
+Switching uses the same credential preservation, locks and process-closing behavior as the CLI. It can close running provider CLIs and desktop apps. Claude selection only changes the profile remembered by `switch_it`; ordinary `claude` and provider desktop apps keep their own configuration. Antigravity selection changes its CLI credential store like `switch_it agy use`. Adding new accounts still happens through the CLI; sign-in for an existing Claude or Antigravity profile can be started from the tray.
 
-Codex quota comes from the active login through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). Claude quota comes from the selected profile through `https://api.anthropic.com/api/oauth/usage`, an internal endpoint that can change. This reads that profile's Claude-managed OAuth credential (its directory-specific Keychain item on macOS, or `.credentials.json` in the profile directory). It never falls back to another profile or the default Claude login, prints credentials, or refreshes/writes Claude tokens. macOS may ask for Keychain access. If the login expires, open that profile with `switch_it claude use NAME` to renew it, or run `switch_it claude login NAME`.
+Codex quota comes from the active login through the official [Codex app-server account/rateLimits/read method](https://developers.openai.com/codex/app-server). Claude quota comes from the selected profile through `https://api.anthropic.com/api/oauth/usage`, an internal endpoint that can change. This reads that profile's Claude-managed OAuth credential (its directory-specific Keychain item on macOS, or `.credentials.json` in the profile directory). It never falls back to another profile or the default Claude login, prints credentials, or refreshes/writes Claude tokens itself. Claude's access tokens are short-lived; when one has expired, switch-it asks Claude Code (`claude auth status --json`) with that profile's configuration directory to renew its own login, then reads the updated credential. macOS may ask for Keychain access. If Claude Code cannot renew the login, the tray offers the profile-specific `switch_it claude login NAME` sign-in action; opening a profile with `switch_it claude use NAME` renews it too.
 
-An ordinary `claude auth login` signs in to Claude's default profile. It does not sign in to a saved switch-it profile. For a profile named `personal`, use `switch_it claude login personal`; the tray's sign-in message identifies the affected profile and its submenu shows the exact command.
+An ordinary `claude auth login` signs in to Claude's default profile. It does not sign in to a saved switch-it profile. For a profile named `personal`, use `switch_it claude login personal`; the tray's clickable sign-in item runs the matching command in a new terminal window for the affected profile. The same applies to an Antigravity profile that needs `switch_it agy login NAME`.
 
 Antigravity quota comes from the official [`agy usage --json` command](https://antigravity.google/docs/cli/commands/usage/), without print mode or a model prompt. Each model group's `remaining_fraction` is multiplied by 100, preserving its weekly/five-hour windows and exact reset timestamps. No plan tier or percentage is guessed when the CLI omits it. The CLI handles authentication and token renewal itself.
 
-Quota requests do not start conversations or model turns. Claude results are cached in memory for up to five minutes per profile and login; a rate-limit response pauses requests for at least five minutes and honors longer `Retry-After` values. Failed requests, expired logins, API-key logins and missing windows show an unavailable message. A failed refresh clears old quota values, and switching profiles discards any outgoing profile's in-flight result. All quota readers are project code using Python's standard library and provider CLIs; no third-party quota package is included.
+Quota requests do not start conversations or model turns. Claude results are cached in memory for up to five minutes per profile and login; a rate-limit response pauses requests for at least five minutes and honors longer `Retry-After` values. Failed requests, unrenewable logins, API-key logins and missing windows show an unavailable message. A failed refresh clears old quota values, and switching profiles discards any outgoing profile's in-flight result. All quota readers are project code using Python's standard library and provider CLIs; no third-party quota package is included.
 
 To install a desktop launcher directly, use `./install.sh app` (Windows: `.\install.ps1 app`). On macOS you can also build a standalone app manually without installing it:
 
@@ -387,6 +388,9 @@ switch_it_lib/
 tests/
   test_switch_it.py       # Tests with fake CLIs and temporary account data
   test_tray.py            # Account snapshots, quota protocol, app packaging
+  test_tray_menu.py       # Tray menu structure, quota summaries and sign-in actions
+  test_tray_login.py      # Cross-platform terminal launch for profile sign-in
+  test_tray_runtime.py    # Tray lifecycle, image loading and CLI entry behavior
   test_claude_usage.py    # Claude quota, profile isolation, redaction and backoff
   test_agy_usage.py       # Real CLI response schema, fractions and error handling
   test_tray_gui.py        # Opt-in native macOS menu smoke test, with fake accounts
@@ -397,6 +401,13 @@ Run tests:
 
 ```sh
 uv run --python '>=3.11' python -m unittest discover -s tests -v
+```
+
+Tray tests keep `switch_it_lib/tray.py` at 100% line coverage:
+
+```sh
+uv run --no-project --with coverage python -m coverage run --source=switch_it_lib -m unittest discover -s tests
+uv run --no-project --with coverage python -m coverage report -m switch_it_lib/tray.py
 ```
 
 Tests do not log in to real accounts or modify your real credentials. The suite uses POSIX shebang fake CLIs and PTY-based menu tests; on Windows those PTY and lock tests are skipped, so the automated suite is mainly intended for macOS/Linux.

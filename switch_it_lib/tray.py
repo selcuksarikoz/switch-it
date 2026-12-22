@@ -3,19 +3,29 @@
 import importlib.util
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from importlib.resources import files
 from pathlib import Path
 
 from . import agy, claude, codex
+from .common import validate_name
 from .constants import PROVIDER_LABELS
 from .desktop import quota_lines, snapshot, window_label
 from .ui import ArgumentParser, notice
 
 TRAY_DEPENDENCIES = ("pystray==0.19.5", "pillow>=10,<13")
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+LINUX_TERMINALS = (
+    "x-terminal-emulator",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+)
 
 
 def _icon_class(pystray):
@@ -43,20 +53,29 @@ def _label(value):
     return " ".join(str(value).split())[:180]
 
 
+def _selected_account(state):
+    return next((row["name"] for row in state["accounts"] if row["selected"]), None)
+
+
+def _needs_sign_in(message):
+    lower = (message or "").lower()
+    return "expired" in lower or "sign in" in lower or "sign-in" in lower
+
+
 def _usage_status(provider, state):
     message = state["usage"]["error"] or ""
     lower = message.lower()
-    selected = next((row["name"] for row in state["accounts"] if row["selected"]), None)
+    selected = _selected_account(state)
     if "choose refresh" in lower:
         return "Loading usage…"
     if "select a claude profile" in lower:
         return "Choose an account"
     if "api-key" in lower:
         return "No subscription quota"
-    if "expired" in lower or "sign in" in lower or "sign-in" in lower:
+    if _needs_sign_in(message):
         return (
             f"Sign in to {selected}"
-            if provider == "claude" and selected
+            if provider in ("claude", "agy") and selected
             else "Sign in required"
         )
     if "keychain" in lower:
@@ -66,6 +85,15 @@ def _usage_status(provider, state):
     if "changed" in lower:
         return "Account changed · refresh"
     return "Usage unavailable"
+
+
+def _sign_in_profile(provider, state):
+    if provider not in ("claude", "agy"):
+        return None
+    error = state["usage"]["error"]
+    if not error or not _needs_sign_in(error):
+        return None
+    return _selected_account(state)
 
 
 def _quota_summary(provider, state):
@@ -92,10 +120,12 @@ def _quota_summary(provider, state):
             bucket["windows"],
             key=lambda value: value["duration_minutes"] or float("inf"),
         ):
+            remaining = window["remaining_percent"]
             label = (
                 "Week" if window["duration_minutes"] == 10080 else window_label(window)
             )
-            parts.append(f"{label} {window['remaining_percent']:g}%")
+            warning = "⚠ " if remaining <= 10 else ""
+            parts.append(f"{warning}{label} {remaining:g}% left")
         if not parts:
             continue
         name = bucket["name"]
@@ -106,8 +136,111 @@ def _quota_summary(provider, state):
             }.get(name, name)
         elif len(buckets) == 1:
             name = ""
-        lines.append((name + " · " if name else "") + " · ".join(parts) + " left")
+        lines.append((name + " · " if name else "") + " · ".join(parts))
     return lines or ["Usage unavailable"]
+
+
+def _login_command(provider, name):
+    validate_name(name)
+    if provider not in ("claude", "agy"):
+        raise ValueError("Sign-in is available for Claude and Antigravity profiles.")
+    return [
+        sys.executable,
+        str(Path(sys.argv[0]).resolve()),
+        provider,
+        "login",
+        name,
+    ]
+
+
+def _write_command_file(command):
+    fd, path = tempfile.mkstemp(prefix="switch-it-login-", suffix=".command")
+    script = Path(path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write('#!/bin/sh\nrm -f -- "$0"\nexec ' + shlex.join(command) + "\n")
+        script.chmod(0o700)
+    except OSError:
+        script.unlink(missing_ok=True)
+        raise
+    return script
+
+
+def _open_macos_login(command):
+    try:
+        script = _write_command_file(command)
+    except OSError:
+        raise ValueError("Could not prepare Terminal sign-in.") from None
+    try:
+        result = subprocess.run(
+            ["open", "-a", "Terminal", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        script.unlink(missing_ok=True)
+        raise ValueError("Could not open Terminal for sign-in.") from None
+    if result.returncode:
+        script.unlink(missing_ok=True)
+        raise ValueError("Could not open Terminal for sign-in.")
+
+
+def _linux_terminal_arguments(terminal, shell_command):
+    name = Path(terminal).name.lower()
+    if name == "gnome-terminal":
+        return [terminal, "--", *shell_command]
+    if name == "xfce4-terminal":
+        return [terminal, "-x", *shell_command]
+    return [terminal, "-e", *shell_command]
+
+
+def _open_linux_login(command, display):
+    shell_command = [
+        "sh",
+        "-c",
+        shlex.join(command)
+        + "; status=$?; printf '\\nPress Enter to close...\\n'; read _; exit $status",
+    ]
+    candidates = []
+    preferred = os.environ.get("TERMINAL")
+    if preferred:
+        candidates.append(preferred)
+    candidates.extend(LINUX_TERMINALS)
+    for candidate in candidates:
+        terminal = shutil.which(candidate)
+        if not terminal:
+            continue
+        try:
+            subprocess.Popen(
+                _linux_terminal_arguments(terminal, shell_command),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            continue
+        return
+    raise ValueError(f"No terminal found. Run: {display} in a terminal.")
+
+
+def _open_windows_login(command):
+    try:
+        subprocess.Popen(command, creationflags=CREATE_NEW_CONSOLE)
+    except OSError:
+        raise ValueError("Could not open a terminal for sign-in.") from None
+
+
+def _open_login(provider, name):
+    command = _login_command(provider, name)
+    if sys.platform == "darwin":
+        _open_macos_login(command)
+    elif sys.platform == "win32":
+        _open_windows_login(command)
+    else:
+        _open_linux_login(command, f"switch_it {provider} login {name}")
 
 
 class TrayApp:
@@ -137,11 +270,9 @@ class TrayApp:
             if self.stopping.is_set():
                 return
             self.data, self.message, self.busy = data, message, False
-            selected = next(
-                (row for row in data["codex"]["accounts"] if row["selected"]), None
-            )
+            selected_name = _selected_account(data["codex"])
             self.icon.title = "switch-it" + (
-                f" · {selected['name']}" if selected else ""
+                f" · {selected_name}" if selected_name else ""
             )
             self.icon.menu = self.menu()
             self.icon.update_menu()
@@ -156,6 +287,16 @@ class TrayApp:
         self.icon.menu = self.menu()
         self.icon.update_menu()
         self.commands.put((provider, name))
+
+    def sign_in(self, provider, name):
+        try:
+            _open_login(provider, name)
+        except (OSError, ValueError) as error:
+            self.message = _label(error)
+        else:
+            self.message = "Ready"
+        self.icon.menu = self.menu()
+        self.icon.update_menu()
 
     def work(self):
         while not self.stopping.is_set():
@@ -188,9 +329,18 @@ class TrayApp:
 
     def menu(self):
         item, menu = self.api.MenuItem, self.api.Menu
+
+        def sign_in_action(provider, name):
+            def launch(icon, menu_item):
+                self.sign_in(provider, name)
+
+            return launch
+
         entries = []
         for provider in ("codex", "claude", "agy"):
             state = self.data[provider]
+            selected = _selected_account(state)
+            login_name = _sign_in_profile(provider, state)
             if entries:
                 entries.append(menu.SEPARATOR)
             accounts = []
@@ -223,13 +373,22 @@ class TrayApp:
             accounts.append(menu.SEPARATOR)
             usage = state["usage"]
             if usage["error"]:
-                status = _usage_status(provider, state)
-                selected = next(
-                    (row["name"] for row in state["accounts"] if row["selected"]), None
-                )
-                if provider == "claude" and status.startswith("Sign in") and selected:
-                    status = f"Run switch_it claude login {selected}"
-                accounts.append(item(_label(status), None, enabled=False))
+                if login_name:
+                    accounts.append(
+                        item(
+                            _label(f"Run switch_it {provider} login {login_name}"),
+                            sign_in_action(provider, login_name),
+                            enabled=not self.busy,
+                        )
+                    )
+                else:
+                    accounts.append(
+                        item(
+                            _label(_usage_status(provider, state)),
+                            None,
+                            enabled=False,
+                        )
+                    )
             else:
                 # Plans and balances are available in CLI status. Keep only
                 # quota windows and their reset times in this detail view.
@@ -242,15 +401,21 @@ class TrayApp:
                 }
                 for line in quota_lines(details):
                     accounts.append(item(_label(line), None, enabled=False))
-            selected = next(
-                (row["name"] for row in state["accounts"] if row["selected"]), None
-            )
             title = PROVIDER_LABELS[provider]
             if selected:
                 title += " · " + selected
             entries.append(item(_label(title), menu(*accounts)))
             for line in _quota_summary(provider, state):
-                entries.append(item(_label(line), None, enabled=False))
+                if login_name:
+                    entries.append(
+                        item(
+                            _label(f"{line}…"),
+                            sign_in_action(provider, login_name),
+                            enabled=not self.busy,
+                        )
+                    )
+                else:
+                    entries.append(item(_label(line), None, enabled=False))
         if (
             not self.busy
             and self.message not in ("Ready", "Updated")

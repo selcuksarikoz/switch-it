@@ -4,7 +4,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from switch_it_lib.tray import TrayApp, _quota_summary
+from switch_it_lib.tray import (
+    TrayApp,
+    _quota_summary,
+    _sign_in_profile,
+    _usage_status,
+)
 
 
 class Item:
@@ -49,6 +54,7 @@ class TrayMenuTests(unittest.TestCase):
         self.app.busy = False
         self.app.message = "Updated"
         self.app.request = Mock()
+        self.app.sign_in = Mock()
         self.app.data = {
             provider: {
                 "accounts": [
@@ -100,12 +106,12 @@ class TrayMenuTests(unittest.TestCase):
             [item.text for item in items],
             [
                 "Codex · work",
-                "5h 68% · Week 79% left",
+                "5h 68% left · Week 79% left",
                 "Claude · work",
-                "5h 100% · Week 87% left",
+                "5h 100% left · Week 87% left",
                 "Antigravity · work",
-                "Gemini · 5h 100% · Week 61.2% left",
-                "Claude/GPT · 5h 100% · Week 50% left",
+                "Gemini · 5h 100% left · Week 61.2% left",
+                "Claude/GPT · 5h 100% left · Week 50% left",
                 "Refresh",
                 "Quit",
             ],
@@ -155,7 +161,7 @@ class TrayMenuTests(unittest.TestCase):
         )
         self.assertEqual(
             _quota_summary("claude", self.app.data["claude"]),
-            ["5h 100% · Week 87% left"],
+            ["5h 100% left · Week 87% left"],
         )
         provider = next(
             item
@@ -170,22 +176,94 @@ class TrayMenuTests(unittest.TestCase):
             )
         )
 
-    def test_signin_message_identifies_profile_and_exact_command_only_in_submenu(self):
+    def test_signin_message_is_clickable_in_main_menu_and_submenu(self):
         self.app.data["claude"]["usage"] = {
             "buckets": [],
             "error": "Claude profile work needs sign-in.",
         }
-        texts = [item.text for item in self.app.menu().items if isinstance(item, Item)]
-        self.assertIn("Sign in to work", texts)
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        self.assertIn("Sign in to work…", [item.text for item in items])
+        self.assertNotIn("Sign in to work", [item.text for item in items])
+        status = next(item for item in items if item.text == "Sign in to work…")
+        self.assertTrue(status.options["enabled"])
+        status.action(None, None)
+        self.app.sign_in.assert_called_once_with("claude", "work")
+
         provider = next(
             item
             for item in self.app.menu().items
             if isinstance(item, Item) and item.text == "Claude · work"
         )
+        command = next(
+            item
+            for item in provider.action.items
+            if isinstance(item, Item) and item.text == "Run switch_it claude login work"
+        )
+        self.assertTrue(command.options["enabled"])
+        command.action(None, None)
+        self.assertEqual(self.app.sign_in.call_count, 2)
+        self.assertEqual(self.app.sign_in.call_args_list[0].args, ("claude", "work"))
+        self.assertEqual(self.app.sign_in.call_args_list[1].args, ("claude", "work"))
+
+    def test_antigravity_signin_uses_its_own_login_command(self):
+        self.app.data["agy"]["usage"] = {
+            "buckets": [],
+            "error": "Sign in with agy login to see Antigravity usage.",
+        }
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        status = next(item for item in items if item.text == "Sign in to work…")
+        status.action(None, None)
+        provider = next(
+            item
+            for item in self.app.menu().items
+            if isinstance(item, Item) and item.text == "Antigravity · work"
+        )
+        command = next(
+            item
+            for item in provider.action.items
+            if isinstance(item, Item) and item.text == "Run switch_it agy login work"
+        )
+        command.action(None, None)
+        self.assertEqual(self.app.sign_in.call_count, 2)
+        self.assertEqual(self.app.sign_in.call_args_list[0].args, ("agy", "work"))
+        self.assertEqual(self.app.sign_in.call_args_list[1].args, ("agy", "work"))
+
+    def test_codex_signin_is_disabled_because_it_has_no_relogin_command(self):
+        self.app.data["codex"]["usage"] = {
+            "buckets": [],
+            "error": "Sign in to Codex to see usage.",
+        }
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        status = next(item for item in items if item.text == "Sign in required")
+        self.assertIsNone(status.action)
+        self.assertFalse(status.options["enabled"])
+        provider = next(
+            item
+            for item in self.app.menu().items
+            if isinstance(item, Item) and item.text == "Codex · work"
+        )
         self.assertIn(
-            "Run switch_it claude login work",
+            "Sign in required",
             [item.text for item in provider.action.items if isinstance(item, Item)],
         )
+
+    def test_busy_menu_disables_signin_actions(self):
+        self.app.busy = True
+        self.app.message = "Refreshing…"
+        self.app.data["claude"]["usage"] = {
+            "buckets": [],
+            "error": "Claude profile work needs sign-in.",
+        }
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        status = next(item for item in items if item.text == "Sign in to work…")
+        self.assertFalse(status.options["enabled"])
+        provider = next(item for item in items if item.text == "Claude · work")
+        command = next(
+            item
+            for item in provider.action.items
+            if isinstance(item, Item) and item.text == "Run switch_it claude login work"
+        )
+        self.assertFalse(command.options["enabled"])
 
     def test_busy_menu_disables_account_switches_and_uses_one_progress_row(self):
         self.app.busy, self.app.message = True, "Refreshing…"
@@ -203,3 +281,191 @@ class TrayMenuTests(unittest.TestCase):
             self.app.message,
             [item.text for item in self.app.menu().items if isinstance(item, Item)],
         )
+
+    def test_quota_summary_marks_only_ten_percent_or_less(self):
+        self.app.data["codex"]["usage"]["buckets"] = [
+            bucket("codex", (10, 10.1)),
+        ]
+        self.assertEqual(
+            _quota_summary("codex", self.app.data["codex"]),
+            ["⚠ 5h 10% left · Week 10.1% left"],
+        )
+        self.app.data["codex"]["usage"]["buckets"] = [
+            bucket("codex", (11, 0)),
+        ]
+        self.assertEqual(
+            _quota_summary("codex", self.app.data["codex"]),
+            ["5h 11% left · ⚠ Week 0% left"],
+        )
+
+    def test_quota_summary_skips_empty_buckets_and_formats_custom_windows(self):
+        state = {
+            "accounts": [],
+            "usage": {
+                "error": None,
+                "buckets": [
+                    {"name": "empty", "windows": []},
+                    {
+                        "name": "custom",
+                        "windows": [
+                            {
+                                "window": "primary",
+                                "duration_minutes": None,
+                                "remaining_percent": 50,
+                            },
+                            {
+                                "window": "burst",
+                                "duration_minutes": 90,
+                                "remaining_percent": 40,
+                            },
+                        ],
+                    },
+                ],
+            },
+        }
+        self.assertEqual(
+            _quota_summary("claude", state),
+            ["custom · 90m 40% left · primary 50% left"],
+        )
+        self.assertEqual(
+            _quota_summary("codex", state),
+            ["custom · 90m 40% left · primary 50% left"],
+        )
+        state["usage"]["buckets"] = [state["usage"]["buckets"][1]]
+        self.assertEqual(
+            _quota_summary("codex", state),
+            ["90m 40% left · primary 50% left"],
+        )
+        state["usage"]["buckets"] = [{"name": "empty", "windows": []}]
+        self.assertEqual(_quota_summary("codex", state), ["Usage unavailable"])
+
+    def test_antigravity_bucket_names_are_shortened_in_summary(self):
+        self.app.data["agy"]["usage"]["buckets"].append(
+            bucket("Other models", (75, 25))
+        )
+        self.assertEqual(
+            _quota_summary("agy", self.app.data["agy"]),
+            [
+                "Gemini · 5h 100% left · Week 61.2% left",
+                "Claude/GPT · 5h 100% left · Week 50% left",
+                "Other models · 5h 75% left · Week 25% left",
+            ],
+        )
+
+    def test_usage_status_covers_every_known_error_category(self):
+        def state(error, selected=True):
+            return {
+                "accounts": [
+                    {
+                        "name": "work",
+                        "email": "work@example.test",
+                        "selected": selected,
+                    }
+                ],
+                "usage": {"buckets": [], "error": error},
+            }
+
+        cases = (
+            ("codex", "Choose Refresh usage to fetch limits.", True, "Loading usage…"),
+            (
+                "claude",
+                "Select a Claude profile to see usage.",
+                True,
+                "Choose an account",
+            ),
+            (
+                "codex",
+                "API-key logins have no subscription quota.",
+                True,
+                "No subscription quota",
+            ),
+            (
+                "claude",
+                "Claude profile 'work' login expired.",
+                True,
+                "Sign in to work",
+            ),
+            (
+                "claude",
+                "Claude profile 'work' needs sign-in.",
+                True,
+                "Sign in to work",
+            ),
+            (
+                "claude",
+                "Claude profile 'work' needs sign-in.",
+                False,
+                "Sign in required",
+            ),
+            (
+                "agy",
+                "Sign in with agy login to see Antigravity usage.",
+                True,
+                "Sign in to work",
+            ),
+            ("codex", "Sign in to Codex to see usage.", True, "Sign in required"),
+            (
+                "claude",
+                "Allow Claude profile access in Keychain to see usage.",
+                True,
+                "Allow Keychain access",
+            ),
+            (
+                "claude",
+                "Claude usage is rate limited. Wait a few minutes.",
+                True,
+                "Usage temporarily limited",
+            ),
+            (
+                "claude",
+                "Claude profile changed during refresh. Refresh again.",
+                True,
+                "Account changed · refresh",
+            ),
+            ("codex", "Something unexpected happened.", True, "Usage unavailable"),
+            ("codex", None, True, "Usage unavailable"),
+        )
+        for provider, error, selected, expected in cases:
+            with self.subTest(error=error, selected=selected):
+                self.assertEqual(
+                    _usage_status(provider, state(error, selected)), expected
+                )
+
+    def test_sign_in_profile_only_returns_selected_login_profiles(self):
+        def state(selected=True, error="needs sign-in"):
+            return {
+                "accounts": [
+                    {
+                        "name": "work",
+                        "email": "work@example.test",
+                        "selected": selected,
+                    }
+                ],
+                "usage": {"buckets": [], "error": error},
+            }
+
+        self.assertEqual(_sign_in_profile("claude", state()), "work")
+        self.assertEqual(_sign_in_profile("agy", state()), "work")
+        self.assertIsNone(_sign_in_profile("codex", state()))
+        self.assertIsNone(_sign_in_profile("claude", state(selected=False)))
+        self.assertIsNone(_sign_in_profile("claude", state(error=None)))
+        self.assertIsNone(_sign_in_profile("claude", state(error="rate limited")))
+        expired = state(error="login expired")
+        self.assertEqual(_sign_in_profile("claude", expired), "work")
+
+    def test_missing_state_rows_remain_visible_as_disabled_information(self):
+        for provider in ("codex", "claude", "agy"):
+            self.app.data[provider]["error"] = "Account data could not be read."
+            self.app.data[provider]["accounts"] = []
+            self.app.data[provider]["current"] = "unsaved@example.test"
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        provider_items = [
+            item for item in items if item.text in ("Codex", "Claude", "Antigravity")
+        ]
+        for provider in provider_items:
+            child = [item for item in provider.action.items if isinstance(item, Item)]
+            texts = [item.text for item in child]
+            self.assertIn("Accounts unavailable", texts)
+            self.assertIn("No saved accounts", texts)
+            if provider.text != "Claude":
+                self.assertIn("unsaved@example.test", texts)

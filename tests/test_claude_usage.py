@@ -77,11 +77,139 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertEqual(self.opener.open.call_count, 3)
         self.assertNotIn("private-token", repr(usage._cache))
 
-    def test_expired_login_does_not_send_request_or_refresh_credentials(self):
-        self.credentials["claudeAiOauth"]["expiresAt"] = 1
-        with self.assertRaisesRegex(usage.UsageUnavailable, "expired"):
+    def test_short_lived_access_token_is_renewed_by_claude_code_before_request(self):
+        for expires in (1, (time.time() + 30) * 1000):
+            with self.subTest(expires=expires):
+                usage._cache.clear()
+                self.opener.reset_mock()
+                self.credentials["claudeAiOauth"]["expiresAt"] = expires
+                renewed = {
+                    "claudeAiOauth": {
+                        "accessToken": "renewed-private-token",
+                        "expiresAt": (time.time() + 3600) * 1000,
+                        "subscriptionType": "max",
+                    }
+                }
+                with (
+                    patch.object(
+                        usage,
+                        "_credentials",
+                        side_effect=[
+                            self.credentials,
+                            renewed,
+                            renewed,
+                            renewed,
+                            renewed,
+                        ],
+                    ),
+                    patch.object(
+                        claude,
+                        "claude_status",
+                        return_value={"loggedIn": True},
+                    ) as status,
+                    patch.object(usage, "build_opener", return_value=self.opener),
+                ):
+                    buckets = usage.claude_limits(self.directory)
+                    self.assertEqual(
+                        usage.claude_limits(self.directory)[0]["windows"][0][
+                            "remaining_percent"
+                        ],
+                        buckets[0]["windows"][0]["remaining_percent"],
+                    )
+                status.assert_called_once_with(self.directory)
+                self.assertEqual(self.opener.open.call_count, 1)
+                request = self.opener.open.call_args.args[0]
+                self.assertEqual(
+                    request.get_header("Authorization"), "Bearer renewed-private-token"
+                )
+                self.assertEqual(buckets[0]["plan"], "max")
+                self.assertNotIn("renewed-private-token", repr(usage._cache))
+                self.assertNotIn("private-token", repr(usage._cache))
+
+    def test_valid_access_token_does_not_invoke_claude_cli(self):
+        with patch.object(claude, "claude_status") as status:
             self.fetch()
-        self.opener.open.assert_not_called()
+        status.assert_not_called()
+        self.assertEqual(self.opener.open.call_count, 1)
+
+    def test_failed_renewal_keeps_expired_login_unavailable_not_logged_out(self):
+        self.credentials["claudeAiOauth"]["expiresAt"] = 1
+        for failure in (
+            None,
+            ValueError("Claude auth status timed out. Try again."),
+            OSError("claude is not installed"),
+        ):
+            with self.subTest(failure=failure):
+                kwargs = (
+                    {"return_value": {"loggedIn": True}}
+                    if failure is None
+                    else {"side_effect": failure}
+                )
+                with (
+                    patch.object(
+                        usage,
+                        "_credentials",
+                        side_effect=[self.credentials, self.credentials],
+                    ),
+                    patch.object(claude, "claude_status", **kwargs) as status,
+                    patch.object(usage, "build_opener") as opener,
+                    self.assertRaises(usage.UsageUnavailable) as caught,
+                ):
+                    usage.claude_limits(self.directory)
+                status.assert_called_once_with(self.directory)
+                opener.assert_not_called()
+                message = str(caught.exception)
+                self.assertIn("unavailable", message)
+                self.assertNotIn("sign-in", message)
+                self.assertNotIn("expired", message)
+
+    def test_renewal_that_clears_dead_login_reports_needs_sign_in(self):
+        self.credentials["claudeAiOauth"]["expiresAt"] = 1
+        cleared = {
+            "claudeAiOauth": {
+                "accessToken": "",
+                "refreshToken": "",
+                "expiresAt": 0,
+            }
+        }
+        with (
+            patch.object(
+                usage, "_credentials", side_effect=[self.credentials, cleared]
+            ),
+            patch.object(
+                claude,
+                "claude_status",
+                side_effect=ValueError("Claude profile is logged out."),
+            ) as status,
+            patch.object(usage, "build_opener") as opener,
+            self.assertRaisesRegex(
+                usage.UsageUnavailable,
+                "Claude profile 'work' needs sign-in. Run switch_it claude login work.",
+            ),
+        ):
+            usage.claude_limits(self.directory)
+        status.assert_called_once_with(self.directory)
+        opener.assert_not_called()
+
+    def test_missing_or_blank_oauth_login_reports_needs_sign_in(self):
+        for credentials in (
+            None,
+            {},
+            {"claudeAiOauth": None},
+            {"claudeAiOauth": {"accessToken": "  "}},
+        ):
+            with (
+                self.subTest(credentials=credentials),
+                patch.object(usage, "_credentials", return_value=credentials),
+                patch.object(claude, "claude_status") as status,
+                patch.object(usage, "build_opener") as opener,
+                self.assertRaisesRegex(
+                    usage.UsageUnavailable, "needs sign-in.*switch_it claude login work"
+                ),
+            ):
+                usage.claude_limits(self.directory)
+            status.assert_not_called()
+            opener.assert_not_called()
 
     def test_login_replaced_while_request_is_running_discards_response(self):
         changed = {"claudeAiOauth": {"accessToken": "other-login"}}
@@ -109,6 +237,35 @@ class ClaudeUsageTests(unittest.TestCase):
                 self.fetch()
         self.assertEqual(self.opener.open.call_count, 1)
         self.assertFalse(any(value[1] for value in usage._cache.values()))
+
+    def test_rate_limit_retry_after_parses_http_dates_and_falls_back_safely(self):
+        with patch.object(usage.time, "time", return_value=0):
+            self.assertEqual(usage._retry_seconds("120"), 300)
+            self.assertEqual(usage._retry_seconds("Thu, 01 Jan 1970 00:10:00 GMT"), 600)
+            self.assertEqual(usage._retry_seconds("not a date"), 300)
+            self.assertEqual(usage._retry_seconds(None), 300)
+        with patch.object(usage.time, "time", return_value=2_000_000_000):
+            self.assertEqual(usage._retry_seconds("Wed, 21 Oct 2015 07:28:00 GMT"), 300)
+
+    def test_expired_cache_entries_are_evicted_without_serving_stale_quota(self):
+        stale_key = ("stale-profile", "stale-token-hash")
+        usage._cache[stale_key] = (time.monotonic() - 1, "stale quota", None)
+        buckets = self.fetch()
+        self.assertNotIn(stale_key, usage._cache)
+        self.assertEqual(buckets[0]["windows"][0]["remaining_percent"], 62.5)
+
+    def test_server_error_is_unavailable_without_claiming_logged_out(self):
+        self.opener.open.side_effect = HTTPError(
+            "https://api.anthropic.com/api/oauth/usage",
+            500,
+            "private response",
+            {},
+            io.BytesIO(),
+        )
+        with self.assertRaises(usage.UsageUnavailable) as caught:
+            self.fetch()
+        self.assertIn("Try again later", str(caught.exception))
+        self.assertNotIn("sign-in", str(caught.exception))
 
     def test_auth_and_malformed_response_errors_do_not_expose_secrets(self):
         for failure in (
@@ -157,11 +314,27 @@ class ClaudeUsageTests(unittest.TestCase):
             with self.assertRaises(usage.UsageUnavailable):
                 usage.normalize_limits(value)
 
+    def test_unusable_reset_timestamps_are_omitted(self):
+        for value in ("not-a-date", "2030-01-02T03:04:05"):
+            with self.subTest(value=value):
+                buckets = usage.normalize_limits(
+                    {"five_hour": {"utilization": 10, "resets_at": value}}
+                )
+                self.assertIsNone(buckets[0]["windows"][0]["resets_at"])
+
     def test_profile_selection_refuses_traversal_and_escaping_symlinks(self):
         selected = self.root / "selected.json"
         self.assertIsNone(usage.selected_profile())
         selected.write_text('{"name":"work"}')
         self.assertEqual(usage.selected_profile(), self.directory)
+        for value in ("[]", '{"name": 3}'):
+            with self.subTest(value=value):
+                selected.write_text(value)
+                self.assertRaisesRegex(
+                    usage.UsageUnavailable,
+                    "Select a Claude profile",
+                    usage.selected_profile,
+                )
         selected.write_text('{"name":"../other"}')
         self.assertRaises(ValueError, usage.selected_profile)
         (self.root / "escape").symlink_to(self.root.parent, target_is_directory=True)
@@ -201,6 +374,34 @@ class ClaudeUsageTests(unittest.TestCase):
             self.assertRaisesRegex(
                 usage.UsageUnavailable, "Keychain", usage._credentials, self.directory
             )
+
+    def test_macos_keychain_accepts_hex_encoded_json(self):
+        encoded = json.dumps(self.credentials).encode().hex()
+        result = subprocess.CompletedProcess([], 0, encoded, "")
+        with (
+            patch.object(usage.sys, "platform", "darwin"),
+            patch.object(usage.subprocess, "run", return_value=result),
+        ):
+            self.assertEqual(usage._credentials(self.directory), self.credentials)
+
+    def test_macos_missing_keychain_item_falls_back_to_profile_file_or_sign_in(self):
+        result = subprocess.CompletedProcess([], 44, "", "")
+        path = self.directory / ".credentials.json"
+        with (
+            patch.object(usage.sys, "platform", "darwin"),
+            patch.object(usage.subprocess, "run", return_value=result),
+            self.assertRaisesRegex(
+                usage.UsageUnavailable,
+                "needs sign-in.*switch_it claude login work",
+            ),
+        ):
+            usage._credentials(self.directory)
+        path.write_text(json.dumps(self.credentials))
+        with (
+            patch.object(usage.sys, "platform", "darwin"),
+            patch.object(usage.subprocess, "run", return_value=result),
+        ):
+            self.assertEqual(usage._credentials(self.directory), self.credentials)
 
     def test_linux_reads_only_the_selected_profile_file(self):
         path = self.directory / ".credentials.json"

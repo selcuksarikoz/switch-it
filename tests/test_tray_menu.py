@@ -18,7 +18,15 @@ from switch_it_lib.tray import (
 
 class Item:
     def __init__(self, text, action=None, **options):
+        # Mirror pystray: checked must be None or a callable, never a bool.
+        checked = options.get("checked")
+        if checked is not None and not callable(checked):
+            raise ValueError(checked)
         self.text, self.action, self.options = text, action, options
+
+    def is_checked(self):
+        checked = self.options.get("checked")
+        return bool(checked and checked(self))
 
 
 class Menu:
@@ -318,7 +326,7 @@ class TrayMenuTests(unittest.TestCase):
                 "Alert at ≤ 5%",
             ],
         )
-        self.assertTrue(all(not choice.options["checked"] for choice in choices))
+        self.assertTrue(all(not choice.is_checked() for choice in choices))
 
         choices[1].action(None, None)
         self.assertEqual(self.app.alarms.thresholds("codex", "work"), {25})
@@ -335,7 +343,7 @@ class TrayMenuTests(unittest.TestCase):
         )
         codex_choices = [item for item in codex.action.items if isinstance(item, Item)]
         self.assertEqual(
-            [choice.options["checked"] for choice in codex_choices],
+            [choice.is_checked() for choice in codex_choices],
             [False, True, False, False],
         )
         codex_choices[1].action(None, None)

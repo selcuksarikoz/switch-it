@@ -478,7 +478,9 @@ class TrayApp:
                             item(
                                 _label(f"Alert at ≤ {threshold:g}%"),
                                 alarm_action(provider, selected, threshold),
-                                checked=threshold in active,
+                                # pystray requires a callable, not a bool.
+                                checked=lambda menu_item, on=threshold
+                                in active: on,
                             )
                             for threshold in ALARM_THRESHOLDS
                         ]

@@ -15,7 +15,15 @@ from pathlib import Path
 from . import agy, claude, claude_usage, codex
 from .alarms import AlarmStore
 from .common import validate_name
-from .constants import ALARM_THRESHOLDS, PROVIDER_LABELS
+from .constants import (
+    ABOUT_CREDITS,
+    ABOUT_FOOTER,
+    ABOUT_TITLE,
+    ALARM_THRESHOLDS,
+    APP_NAME,
+    APP_VERSION,
+    PROVIDER_LABELS,
+)
 from .desktop import quota_lines, snapshot, window_label
 from .ui import ArgumentParser, notice
 
@@ -254,6 +262,100 @@ def _open_login(provider, name):
         _open_linux_login(command, f"switch_it {provider} login {name}")
 
 
+def _about_text():
+    return "\n".join(
+        [f"{APP_NAME} {APP_VERSION}", "", *ABOUT_CREDITS, "", ABOUT_FOOTER]
+    )
+
+
+def _show_macos_about():
+    """The standard macOS About panel; must run on the main thread."""
+    from AppKit import (
+        NSApplication,
+        NSAttributedString,
+        NSImage,
+        NSMutableParagraphStyle,
+        NSParagraphStyleAttributeName,
+        NSTextAlignmentCenter,
+    )
+
+    style = NSMutableParagraphStyle.alloc().init()
+    style.setAlignment_(NSTextAlignmentCenter)
+    credits = NSAttributedString.alloc().initWithString_attributes_(
+        "\n".join(ABOUT_CREDITS), {NSParagraphStyleAttributeName: style}
+    )
+    # Python is the running process, so every value is given explicitly;
+    # otherwise the panel would describe Python instead of Switch-it.
+    options = {
+        "ApplicationName": APP_NAME,
+        "ApplicationVersion": APP_VERSION,
+        "Version": "",
+        "Credits": credits,
+        # The bottom line; left out, macOS shows Python's copyright here.
+        "Copyright": ABOUT_FOOTER,
+    }
+    # Read the bytes: inside the installed .pyz archive there is no file path
+    # AppKit could open, and the panel would show Python's icon instead.
+    from Foundation import NSData
+
+    artwork = files("switch_it_lib").joinpath("assets/switch-it.png").read_bytes()
+    icon = NSImage.alloc().initWithData_(
+        NSData.dataWithBytes_length_(artwork, len(artwork))
+    )
+    if icon is not None:
+        options["ApplicationIcon"] = icon
+    app = NSApplication.sharedApplication()
+    # A menu bar app is never active on its own; bring the panel to the front.
+    app.activateIgnoringOtherApps_(True)
+    app.orderFrontStandardAboutPanelWithOptions_(options)
+
+
+def _show_windows_about():
+    import ctypes
+
+    information, topmost = 0x40, 0x40000
+    # A modal message box blocks its thread; keep the tray menu responsive.
+    threading.Thread(
+        target=ctypes.windll.user32.MessageBoxW,
+        args=(None, _about_text(), ABOUT_TITLE, information | topmost),
+        daemon=True,
+    ).start()
+
+
+def _show_linux_about():
+    """Return False when no dialog tool exists, so the caller can notify."""
+    for tool, arguments in (
+        # "switch-it" is the icon the Linux app install adds to the icon theme.
+        (
+            "zenity",
+            [
+                "--info",
+                "--title",
+                ABOUT_TITLE,
+                "--window-icon",
+                "switch-it",
+                "--text",
+                _about_text(),
+            ],
+        ),
+        (
+            "kdialog",
+            ["--title", ABOUT_TITLE, "--icon", "switch-it", "--msgbox", _about_text()],
+        ),
+    ):
+        found = shutil.which(tool)
+        if found:
+            subprocess.Popen(
+                [found, *arguments],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+    return False
+
+
 class TrayApp:
     def __init__(self, pystray, image, interval):
         icon_class = _icon_class(pystray)
@@ -329,6 +431,21 @@ class TrayApp:
         self.message = f"Switching to {name}…" if name else "Refreshing…"
         self.refresh_menu()
         self.commands.put((provider, name))
+
+    def show_about(self):
+        try:
+            if sys.platform == "darwin":
+                self.on_ui(_show_macos_about)
+                return
+            if sys.platform == "win32":
+                _show_windows_about()
+                return
+            if _show_linux_about():
+                return
+        except Exception:  # noqa: BLE001
+            # The About window is optional; fall back to a notification.
+            pass
+        self.notify(ABOUT_TITLE, _about_text())
 
     def allow_keychain(self):
         if self.busy or self.stopping.is_set():
@@ -560,6 +677,7 @@ class TrayApp:
                     lambda icon, entry: self.request(),
                     enabled=not self.busy,
                 ),
+                item(ABOUT_TITLE + "…", lambda icon, entry: self.show_about()),
                 item("Quit", lambda icon, entry: self.quit()),
             ]
         )

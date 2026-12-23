@@ -1,6 +1,7 @@
 """Single home for switch_it's fixed names, paths, limits and timeouts."""
 
 import os
+import re
 
 IS_WINDOWS = os.name == "nt"
 
@@ -146,6 +147,10 @@ TASKLIST_COMMAND = "tasklist"
 TASKLIST_FILTER_FLAG = "/FI"
 TASKLIST_PID_FILTER = "PID eq "
 PROCESS_STOP_TIMEOUT = 2.0
+# The tray runs `python …/switch_it.pyz tray` under `uv run`, from the macOS
+# bundle, the Linux runner or the Windows shortcut. Matched lowercased.
+TRAY_PROCESS_PATTERN = re.compile(r"switch_it\.pyz?[\"']?\s+tray(?:\s|$)")
+TRAY_PROCESS_LABEL = "Switch-it"
 PROCESS_POLL_INTERVAL = 0.05
 PROCESS_STATE_COMMAND = ("ps", "-o", "stat=", "-p")
 ZOMBIE_STATE_MARKER = "Z"
@@ -228,3 +233,9 @@ KEY_ALIASES = {
     "j": KEY_DOWN,
     "k": KEY_UP,
 }
+
+APP_NAME = "Switch-it"
+APP_VERSION = "1.0"
+ABOUT_TITLE = "About " + APP_NAME
+ABOUT_CREDITS = ("Selcuk Sarikoz", "selcuksarikozde@gmail.com")
+ABOUT_FOOTER = "Made with ♥ in Stuttgart"

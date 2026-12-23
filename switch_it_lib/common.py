@@ -26,6 +26,8 @@ from .constants import (
     TASKKILL_COMMAND,
     TASKKILL_FORCE_FLAG,
     TASKKILL_PID_FLAG,
+    TRAY_PROCESS_LABEL,
+    TRAY_PROCESS_PATTERN,
     ZOMBIE_STATE_MARKER,
 )
 from .ui import notice
@@ -123,8 +125,8 @@ def _executable_name(command):
     return name
 
 
-def provider_processes(provider):
-    """Find Codex/Claude CLIs, daemons and desktop apps by their process name."""
+def _process_entries():
+    """Return (pid, parent pid, command line) for every visible process."""
     try:
         result = subprocess.run(
             PROCESS_COMMAND,
@@ -134,14 +136,51 @@ def provider_processes(provider):
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return [], {}
+        return []
     if result.returncode:
-        return [], {}
-    entries = (
+        return []
+    return (
         _parse_windows_processes(result.stdout)
         if IS_WINDOWS
         else _parse_posix_processes(result.stdout)
     )
+
+
+def _without_ancestors(processes, parents):
+    """Never stop switch_it's own process chain, such as the terminal."""
+    ancestors = set()
+    pid = os.getpid()
+    while pid and pid in parents and pid not in ancestors:
+        ancestors.add(pid)
+        pid = parents[pid]
+    return [(pid, name) for pid, name in processes if pid not in ancestors]
+
+
+def tray_processes():
+    """Find the tray app: its uv launcher and the Python process it starts."""
+    processes, parents = [], {}
+    for pid, ppid, command in _process_entries():
+        parents[pid] = ppid
+        if TRAY_PROCESS_PATTERN.search(command.lower()):
+            processes.append((pid, TRAY_PROCESS_LABEL))
+    return processes, parents
+
+
+def close_tray_processes():
+    """Stop a running tray app, if any, so an install can replace it."""
+    targets = _without_ancestors(*tray_processes())
+    if not targets:
+        return
+    notice(f"Closing the running {TRAY_PROCESS_LABEL} app.", "warning", flush=True)
+    if IS_WINDOWS:
+        _close_windows(targets, TRAY_PROCESS_LABEL)
+    else:
+        _close_posix(targets, TRAY_PROCESS_LABEL)
+
+
+def provider_processes(provider):
+    """Find Codex/Claude CLIs, daemons and desktop apps by their process name."""
+    entries = _process_entries()
     rules = PROCESS_MATCHERS[provider]
     processes, parents = [], {}
     for pid, ppid, command in entries:
@@ -226,13 +265,7 @@ def close_provider_processes(provider):
     """
     if os.environ.get(KEEP_PROCESSES_ENV):
         return
-    processes, parents = provider_processes(provider)
-    ancestors = set()
-    pid = os.getpid()
-    while pid and pid in parents and pid not in ancestors:
-        ancestors.add(pid)
-        pid = parents[pid]
-    targets = [(pid, name) for pid, name in processes if pid not in ancestors]
+    targets = _without_ancestors(*provider_processes(provider))
     if not targets:
         return
     names = ", ".join(sorted({name for _, name in targets}))

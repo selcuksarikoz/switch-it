@@ -11,6 +11,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .bundle import build_app, provider_paths
+from .common import close_tray_processes
 from .tray import TRAY_DEPENDENCIES
 from .ui import ArgumentParser, notice
 
@@ -161,6 +162,31 @@ def windows_app(uv, archive, home):
     return destination
 
 
+def launch_app(system, app, runner):
+    """Open the freshly installed tray app; report whether it was started."""
+    try:
+        if system == "darwin":
+            return (
+                subprocess.run(
+                    ["/usr/bin/open", str(app)], capture_output=True, check=False
+                ).returncode
+                == 0
+            )
+        if system == "win32":
+            os.startfile(str(app))  # Opens the Start menu shortcut.
+            return True
+        subprocess.Popen(
+            [str(runner)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 def install(source, uv, mode, system=None):
     system = sys.platform if system is None else system
     if system not in ("darwin", "linux", "win32"):
@@ -191,6 +217,10 @@ def install(source, uv, mode, system=None):
         )
     archive = build_archive(Path(source))
     notice(f"Built: {archive}", "success")
+    if mode in ("app", "both"):
+        # Always stop the old app, also when nothing seems to be running, so
+        # it neither keeps old code nor holds files that are about to change.
+        close_tray_processes()
     if mode != "app" or system != "darwin":
         installed = install_dir / "switch_it.pyz"
         replace_file(installed, archive.read_bytes())
@@ -245,21 +275,21 @@ def install(source, uv, mode, system=None):
             app = windows_app(uv, installed, home)
         results["app"] = app
         notice(f"Installed app: {app}", "success")
-        notice(
-            "Open Switch-it from "
-            + (
-                "Finder."
-                if system == "darwin"
-                else "your application menu."
-                if system == "linux"
-                else "the Start menu."
-            ),
-            "info",
-        )
-        notice(
-            "First launch downloads GUI dependencies via uv. Restart the app after updating.",
-            "muted",
-        )
+        if launch_app(system, app, installed.parent / "switch-it-tray"):
+            notice("Started Switch-it.", "success")
+        else:
+            notice(
+                "Could not start Switch-it. Open it from "
+                + (
+                    "Finder."
+                    if system == "darwin"
+                    else "your application menu."
+                    if system == "linux"
+                    else "the Start menu."
+                ),
+                "warning",
+            )
+        notice("First launch downloads GUI dependencies via uv.", "muted")
         if system == "linux":
             notice(
                 "Linux requires an AppIndicator/GTK tray backend and a graphical desktop.",

@@ -138,6 +138,7 @@ class TrayMenuTests(unittest.TestCase):
                 "Claude/GPT · 5h 100% left · Week 50% left",
                 "Alarms",
                 "Refresh",
+                "About Switch-it…",
                 "Quit",
             ],
         )
@@ -337,11 +338,49 @@ class TrayMenuTests(unittest.TestCase):
         )
         self.assertFalse(command.options["enabled"])
 
+    def test_about_opens_a_window_for_each_platform(self):
+        items = [item for item in self.app.menu().items if isinstance(item, Item)]
+        about = next(item for item in items if item.text == "About Switch-it…")
+        self.app.on_ui = Mock()
+        self.app.notify = Mock()
+        with patch.object(tray.sys, "platform", "darwin"):
+            about.action(None, about)
+        self.app.on_ui.assert_called_once_with(tray._show_macos_about)
+        with (
+            patch.object(tray.sys, "platform", "win32"),
+            patch.object(tray, "_show_windows_about") as windows,
+        ):
+            about.action(None, about)
+        windows.assert_called_once_with()
+        with (
+            patch.object(tray.sys, "platform", "linux"),
+            patch.object(tray.shutil, "which", return_value="/usr/bin/zenity"),
+            patch.object(tray.subprocess, "Popen") as popen,
+        ):
+            about.action(None, about)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[:2], ["/usr/bin/zenity", "--info"])
+        self.assertEqual(
+            command[command.index("--window-icon") + 1], "switch-it"
+        )
+        self.assertIn("Made with ♥ in Stuttgart", command[-1])
+        self.app.notify.assert_not_called()
+        with (
+            patch.object(tray.sys, "platform", "linux"),
+            patch.object(tray.shutil, "which", return_value=None),
+        ):
+            about.action(None, about)
+        title, text = self.app.notify.call_args.args
+        self.assertEqual(title, "About Switch-it")
+        for line in ("Selcuk Sarikoz", "selcuksarikozde@gmail.com", "Stuttgart"):
+            self.assertIn(line, text)
+
     def test_busy_menu_disables_account_switches_and_uses_one_progress_row(self):
         self.app.busy, self.app.message = True, "Refreshing…"
         items = [item for item in self.app.menu().items if isinstance(item, Item)]
         self.assertEqual([item.text for item in items].count("Refreshing…"), 1)
-        self.assertFalse(items[-2].options["enabled"])
+        progress = next(item for item in items if item.text == "Refreshing…")
+        self.assertFalse(progress.options["enabled"])
         for provider in (item for item in items if isinstance(item.action, Menu)):
             for account in provider.action.items:
                 if isinstance(account, Item) and callable(account.action):

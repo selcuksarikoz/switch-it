@@ -12,15 +12,17 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from switch_it_lib import installer
+from switch_it_lib import common, installer
 from switch_it_lib.bundle import build_app
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallerTests(unittest.TestCase):
+    _real_launch = staticmethod(installer.launch_app)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -66,6 +68,15 @@ class InstallerTests(unittest.TestCase):
         home = patch.object(Path, "home", return_value=self.home)
         home.start()
         self.addCleanup(home.stop)
+        # Never stop the developer's real tray app or open the test build.
+        self.close = Mock()
+        self.launch = Mock(return_value=True)
+        for change in (
+            patch.object(installer, "close_tray_processes", self.close),
+            patch.object(installer, "launch_app", self.launch),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
         output = contextlib.redirect_stdout(io.StringIO())
         output.__enter__()
         self.addCleanup(output.__exit__, None, None, None)
@@ -128,6 +139,78 @@ class InstallerTests(unittest.TestCase):
             arguments[-2:], [str(self.data / "switch-it/bin/switch_it.pyz"), "tray"]
         )
         self.assertIn("pystray==0.19.5", arguments)
+
+    def test_app_install_closes_old_app_first_then_starts_new_one(self):
+        installed = self.data / "switch-it/bin/switch_it.pyz"
+        self.close.side_effect = lambda: self.assertFalse(installed.exists())
+        for system, mode in (("linux", "app"), ("darwin", "app"), ("linux", "both")):
+            with self.subTest(system=system, mode=mode):
+                self.close.reset_mock()
+                self.launch.reset_mock()
+                result = self.install(mode, system)
+                self.close.assert_called_once_with()
+                self.launch.assert_called_once()
+                launched = self.launch.call_args.args
+                self.assertEqual(launched[:2], (system, result["app"]))
+                if system == "linux":
+                    self.assertEqual(
+                        launched[2], installed.parent / "switch-it-tray"
+                    )
+                installed.unlink(missing_ok=True)
+
+    def test_cli_install_leaves_the_app_alone(self):
+        self.install("cli")
+        self.close.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_failed_start_points_to_the_app_menu(self):
+        self.launch.return_value = False
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.install("app", "darwin")
+        self.assertIn("Could not start Switch-it. Open it from Finder.", output.getvalue())
+
+    def test_launch_app_uses_each_platform_opener(self):
+        app, runner = self.root / "Switch-it.app", self.root / "switch-it-tray"
+        real = InstallerTests._real_launch
+        with patch.object(installer.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(real("darwin", app, runner))
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/open", str(app)])
+        with patch.object(installer.subprocess, "Popen") as popen:
+            self.assertTrue(real("linux", self.root / "x.desktop", runner))
+        self.assertEqual(popen.call_args.args[0], [str(runner)])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        with patch.object(installer.subprocess, "Popen", side_effect=OSError):
+            self.assertFalse(real("linux", self.root / "x.desktop", runner))
+        with patch.object(installer.os, "startfile", create=True) as startfile:
+            self.assertTrue(real("win32", self.root / "Switch-it.lnk", runner))
+        startfile.assert_called_once_with(str(self.root / "Switch-it.lnk"))
+
+    def test_close_tray_processes_stops_only_the_tray_and_not_itself(self):
+        entries = [
+            (10, 1, "/bin/uv run --no-project python /a/Switch-it.app/Contents/Resources/switch_it.pyz tray"),
+            (11, 10, "/usr/bin/python3 /a/Switch-it.app/Contents/Resources/switch_it.pyz tray"),
+            (12, 1, "/usr/bin/python3 /a/switch_it.pyz status --usage"),
+            (13, 1, "/usr/local/bin/claude"),
+            (os.getpid(), 1, "python switch_it.py tray"),
+        ]
+        with (
+            patch.object(common, "_process_entries", return_value=entries),
+            patch.object(common, "_close_posix") as close_posix,
+            patch.object(common, "_close_windows") as close_windows,
+            patch.object(common, "IS_WINDOWS", False),
+        ):
+            common.close_tray_processes()
+        close_windows.assert_not_called()
+        self.assertEqual(
+            [pid for pid, _ in close_posix.call_args.args[0]], [10, 11]
+        )
+        with (
+            patch.object(common, "_process_entries", return_value=entries[2:4]),
+            patch.object(common, "_close_posix") as close_posix,
+        ):
+            common.close_tray_processes()
+        close_posix.assert_not_called()
 
     def test_both_installs_both_and_can_be_repeated(self):
         first = self.install("both")

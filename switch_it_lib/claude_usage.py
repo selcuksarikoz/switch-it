@@ -200,11 +200,11 @@ def _token_expires_soon(oauth):
 
 
 def _renewed_oauth(directory):
-    # Claude manages its own refresh token and credential storage. Running the
-    # status command renews an expired access token, or clears a dead login,
-    # without switch-it writing to Keychain or credential files.
+    # Claude manages its own refresh token and credential storage. Starting it
+    # with a local command renews an expired access token, or clears a dead
+    # login, without switch-it writing to Keychain or credential files.
     try:
-        claude.claude_status(directory)
+        claude.claude_renew(directory)
     except (OSError, ValueError):
         pass
     oauth, token = _oauth_token(_credentials(directory), directory)

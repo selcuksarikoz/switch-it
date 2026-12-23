@@ -41,6 +41,9 @@ CLAUDE_META_FILE = ".switch-it.json"
 CLAUDE_SELECTED_FILE = "selected.json"
 CLAUDE_SWITCH_LOCK = ".switch-it.lock"
 CLAUDE_STATUS_COMMAND = ("auth", "status", "--json")
+# A local slash command: no model turn, but Claude Code renews an expired
+# access token while it starts. `auth status` only reads local state.
+CLAUDE_RENEW_COMMAND = ("-p", "/cost")
 CLAUDE_LOGIN_COMMAND = ("auth", "login", "--claudeai")
 CLAUDE_AUTH_OVERRIDES = (
     "ANTHROPIC_API_KEY",

@@ -15,6 +15,7 @@ from .constants import (
     CLAUDE_DATA_DEFAULT,
     CLAUDE_LOGIN_COMMAND,
     CLAUDE_META_FILE,
+    CLAUDE_RENEW_COMMAND,
     CLAUDE_SELECTED_FILE,
     CLAUDE_STATUS_COMMAND,
     CLAUDE_STORE_DIR,
@@ -43,6 +44,26 @@ def claude_env(directory):
             + ", ".join(present)
         )
     return {**os.environ, CLAUDE_CONFIG_DIR_ENV: str(directory.resolve())}
+
+
+def claude_renew(directory):
+    """Let Claude Code renew this profile's expired access token itself.
+
+    Claude stores the renewed login in the profile's own Keychain item or
+    credentials file; switch-it only re-reads it afterwards.
+    """
+    try:
+        subprocess.run(
+            [CLAUDE, *CLAUDE_RENEW_COMMAND],
+            env=claude_env(directory),
+            cwd=directory,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("Claude login renewal timed out. Try again.") from None
 
 
 def claude_status(directory):

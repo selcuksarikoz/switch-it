@@ -104,7 +104,7 @@ class ClaudeUsageTests(unittest.TestCase):
                     ),
                     patch.object(
                         claude,
-                        "claude_status",
+                        "claude_renew",
                         return_value={"loggedIn": True},
                     ) as status,
                     patch.object(usage, "build_opener", return_value=self.opener),
@@ -126,8 +126,30 @@ class ClaudeUsageTests(unittest.TestCase):
                 self.assertNotIn("renewed-private-token", repr(usage._cache))
                 self.assertNotIn("private-token", repr(usage._cache))
 
+    def test_renewal_starts_claude_with_local_command_in_profile(self):
+        with (
+            patch.object(claude, "claude_env", return_value={"profile": "work"}),
+            patch.object(claude.subprocess, "run") as run,
+        ):
+            claude.claude_renew(self.directory)
+        command = run.call_args.args[0]
+        self.assertEqual(command, [claude.CLAUDE, "-p", "/cost"])
+        options = run.call_args.kwargs
+        self.assertEqual(options["env"], {"profile": "work"})
+        self.assertEqual(options["cwd"], self.directory)
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        with (
+            patch.object(
+                claude.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(command, 30),
+            ),
+            self.assertRaisesRegex(ValueError, "timed out"),
+        ):
+            claude.claude_renew(self.directory)
+
     def test_valid_access_token_does_not_invoke_claude_cli(self):
-        with patch.object(claude, "claude_status") as status:
+        with patch.object(claude, "claude_renew") as status:
             self.fetch()
         status.assert_not_called()
         self.assertEqual(self.opener.open.call_count, 1)
@@ -151,7 +173,7 @@ class ClaudeUsageTests(unittest.TestCase):
                         "_credentials",
                         side_effect=[self.credentials, self.credentials],
                     ),
-                    patch.object(claude, "claude_status", **kwargs) as status,
+                    patch.object(claude, "claude_renew", **kwargs) as status,
                     patch.object(usage, "build_opener") as opener,
                     self.assertRaises(usage.UsageUnavailable) as caught,
                 ):
@@ -179,7 +201,7 @@ class ClaudeUsageTests(unittest.TestCase):
             ),
             patch.object(
                 claude,
-                "claude_status",
+                "claude_renew",
                 side_effect=ValueError("Claude profile is logged out."),
             ) as status,
             patch.object(usage, "build_opener") as opener,
@@ -202,7 +224,7 @@ class ClaudeUsageTests(unittest.TestCase):
             with (
                 self.subTest(credentials=credentials),
                 patch.object(usage, "_credentials", return_value=credentials),
-                patch.object(claude, "claude_status") as status,
+                patch.object(claude, "claude_renew") as status,
                 patch.object(usage, "build_opener") as opener,
                 self.assertRaisesRegex(
                     usage.UsageUnavailable, "needs sign-in.*switch_it claude login work"

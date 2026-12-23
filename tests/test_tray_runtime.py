@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from switch_it_lib import bundle, tray
 from switch_it_lib.alarms import AlarmStore
+from switch_it_lib.tray_settings import TraySettings
 
 
 class Item:
@@ -39,6 +40,11 @@ class FakeIcon:
         self.run_error = None
         self.setup = None
         self.notifications = []
+        self.status_text = ""
+        self.status_provider = None
+
+    def set_status_text(self, text, provider=None):
+        self.status_text, self.status_provider = text, provider
 
     def update_menu(self):
         self.updated += 1
@@ -107,6 +113,8 @@ def make_app(data=None):
     app.interval = 120
     app.worker = None
     app.alarms = AlarmStore(Path(os.devnull))
+    app.settings = TraySettings(Path(os.devnull))
+    app.status_text_supported = False
     app.icon = FakeIcon("switch-it", "image", "switch-it", menu=app.menu())
     app.on_ui = lambda callback: callback()
     return app
@@ -126,10 +134,17 @@ class IconClassTests(unittest.TestCase):
         appkit = ModuleType("AppKit")
         appkit.NSApplication = SimpleNamespace(sharedApplication=lambda: application)
         appkit.NSApplicationActivationPolicyAccessory = 1
+        appkit.NSImageLeading = 2
 
         class BaseIcon:
             def __init__(self, name, image, title, menu=None):
                 self._icon_image = SimpleNamespace(template=False)
+                self._icon = image
+                self.visible = False
+                self._status_bar = SimpleNamespace(thickness=lambda: 22)
+
+            def _update_title(self):
+                self.title_updated = True
 
             def _assert_image(self):
                 self.asserted = True
@@ -146,10 +161,31 @@ class IconClassTests(unittest.TestCase):
         self.assertEqual(policy_calls, [1])
         self.assertTrue(issubclass(result, BaseIcon))
         icon = result("switch-it", object(), "switch-it", menu=None)
+        button = Mock()
+        icon._status_item = SimpleNamespace(button=lambda: button)
         icon._icon_image = SimpleNamespace(setTemplate_=set_template)
         icon._assert_image()
         self.assertTrue(icon.asserted)
         self.assertTrue(BaseIcon.last_template)
+        button.setImage_.assert_called_with(icon._icon_image)
+        icon._update_title()
+        button.setTitle_.assert_called_with("")
+        self.assertTrue(icon.title_updated)
+        with patch.object(tray, "_provider_image", return_value="COMBINED") as compose:
+            icon.set_status_text("work · 5h 68% left", "codex")
+            button.setTitle_.assert_called_with(" work · 5h 68% left")
+            button.setImagePosition_.assert_called_with(2)
+            self.assertEqual(compose.call_count, 1)
+            icon.visible = True
+            icon.set_status_text("personal · 5h 50% left", "codex")
+            button.setImage_.assert_called_with("COMBINED")
+            self.assertEqual(compose.call_count, 1)
+            icon.set_status_text("work · Week 80% left", "claude")
+            self.assertEqual(compose.call_count, 2)
+            icon.set_status_text("")
+            button.setImage_.assert_called_with(icon._icon_image)
+            button.setTitle_.assert_called_with("")
+            self.assertEqual(compose.call_count, 2)
 
 
 class TrayAppLifecycleTests(unittest.TestCase):
@@ -157,7 +193,7 @@ class TrayAppLifecycleTests(unittest.TestCase):
         data = sample_data()
         api = SimpleNamespace(MenuItem=Item, Menu=Menu)
         alarms = Mock()
-        alarms.thresholds.return_value = set()
+        alarms.threshold = None
         with (
             patch.object(tray, "_icon_class", return_value=FakeIcon),
             patch.object(tray, "snapshot", return_value=data),
@@ -175,7 +211,7 @@ class TrayAppLifecycleTests(unittest.TestCase):
         self.assertTrue(app.commands.empty())
         self.assertEqual(app.icon.name, "switch-it")
         self.assertEqual(app.icon.image, "IMAGE")
-        self.assertEqual(app.icon.title, "switch-it")
+        self.assertEqual(app.icon.title, "switch-it · work")
         self.assertIsInstance(app.icon.menu, Menu)
 
     def test_on_ui_runs_immediately_off_macos_and_schedules_on_macos(self):
@@ -267,6 +303,39 @@ class TrayAppLifecycleTests(unittest.TestCase):
         app.on_ui = on_ui
         app.work()
         self.assertEqual(callbacks, [app.request])
+
+    def test_manual_and_periodic_refresh_publish_latest_compact_status(self):
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                app = make_app()
+                app.status_text_supported = True
+                app.settings.provider = "agy"
+                app.interval = 0.01
+                app.refresh_menu()
+                self.assertEqual(app.icon.status_text, "work · 5h 75%")
+                fresh = sample_data()
+                fresh["agy"]["accounts"] = []
+                fresh["agy"]["current"] = None
+                fresh["agy"]["usage"]["buckets"][0]["windows"][0][
+                    "remaining_percent"
+                ] = 12.4
+                fresh["updated_at"] = "2026-12-23T12:36:00+01:00"
+                publish = app.publish
+
+                def stop_after_publish(*args, publish=publish, app=app):
+                    publish(*args)
+                    app.stopping.set()
+
+                app.publish = stop_after_publish
+                if not automatic:
+                    app.request()
+                with patch.object(tray, "snapshot", return_value=fresh) as refresh:
+                    app.work()
+                refresh.assert_called_once_with(include_usage=True)
+                self.assertEqual(app.icon.status_text, "5h 12.4%")
+                self.assertEqual(app.icon.status_provider, "agy")
+                self.assertIn("Updated 2026-12-23 12:36:00+01:00", app.icon.title)
+                self.assertFalse(app.busy)
 
     def test_work_handles_refresh_and_switch_failures(self):
         app = make_app()
@@ -458,6 +527,28 @@ class TrayAppLifecycleTests(unittest.TestCase):
 
 
 class TrayImageTests(unittest.TestCase):
+    def test_provider_image_uses_only_the_provider_artwork_as_a_retina_template(self):
+        appkit, foundation = (ModuleType(name) for name in ("AppKit", "Foundation"))
+        native = Mock()
+        appkit.NSImage = Mock()
+        appkit.NSImage.alloc.return_value.initWithData_.return_value = native
+        foundation.NSData = SimpleNamespace(
+            dataWithBytes_length_=lambda data, length: data
+        )
+        with patch.dict(sys.modules, {"AppKit": appkit, "Foundation": foundation}):
+            for provider in ("codex", "claude", "agy"):
+                self.assertIs(tray._provider_image(provider, 22), native)
+                artwork = (
+                    tray.files("switch_it_lib")
+                    .joinpath("assets", "providers", f"{provider}.png")
+                    .read_bytes()
+                )
+                appkit.NSImage.alloc.return_value.initWithData_.assert_called_with(
+                    artwork
+                )
+        native.setSize_.assert_called_with((16, 16))
+        native.setTemplate_.assert_called_with(True)
+
     def test_image_loads_platform_asset_and_converts_to_rgba(self):
         opened = []
         converted = []

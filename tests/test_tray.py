@@ -304,6 +304,7 @@ class DesktopTests(unittest.TestCase):
         from switch_it_lib.alarms import AlarmStore
 
         app.alarms = AlarmStore(Path(os.devnull))
+        app.status_text_supported = False
         app.data = {
             "codex": {
                 "accounts": [],

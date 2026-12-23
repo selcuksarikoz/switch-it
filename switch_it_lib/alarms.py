@@ -26,6 +26,36 @@ _KEY_SEPARATOR = "\x1f"
 # Providers report reset times that drift by a second or so between refreshes;
 # a genuinely new quota cycle moves the reset by hours.
 _RESET_TOLERANCE_SECONDS = 3600
+# Saved profile names cannot contain '@', so this cannot collide with a name.
+ACTIVE_LOGIN = "@active"
+
+
+def active_account(state):
+    """Resolve named profiles, unsaved logins and successful anonymous usage alike."""
+    for row in state.get("accounts") or []:
+        if (
+            isinstance(row, dict)
+            and row.get("selected")
+            and isinstance(row.get("name"), str)
+            and row["name"]
+        ):
+            return row["name"]
+    current = state.get("current")
+    if isinstance(current, str) and current.strip():
+        return current
+    usage = state.get("usage")
+    if (
+        isinstance(usage, dict)
+        and not usage.get("error")
+        and isinstance(usage.get("buckets"), list)
+        and usage["buckets"]
+    ):
+        return ACTIVE_LOGIN
+    return None
+
+
+def account_label(account):
+    return "Active login" if account == ACTIVE_LOGIN else account
 
 
 def _normalize_threshold(value):
@@ -91,17 +121,17 @@ def _format_alert(provider, account, threshold, windows):
         )
         for bucket, window in windows
     ]
-    title = f"Quota alert · {PROVIDER_LABELS[provider]} · {account}"
+    title = f"Quota alert · {PROVIDER_LABELS[provider]} · {account_label(account)}"
     message = " · ".join(parts) + f" (alarm threshold: {threshold:g}%)"
     return title, message
 
 
 class AlarmStore:
-    """Remember per-account thresholds and which quota cycles notified."""
+    """Remember one global threshold and per-account quota notification cycles."""
 
     def __init__(self, path=None):
         self.path = Path(ALARMS_PATH if path is None else path)
-        self.alarms = set()
+        self.threshold = None
         self.fired = {}
         self.load()
 
@@ -112,97 +142,65 @@ class AlarmStore:
             return
         if not isinstance(payload, dict):
             return
-        entries = payload.get("alarms", [])
-        if isinstance(entries, list):
-            for entry in entries:
-                alarm = _parse_alarm(entry)
-                if alarm:
-                    self.alarms.add(alarm)
+        if "threshold" in payload:
+            self.threshold = _normalize_threshold(payload["threshold"])
+        else:
+            # Preserve the earliest enabled alert when migrating account rules.
+            entries = payload.get("alarms", [])
+            if isinstance(entries, list):
+                thresholds = [
+                    alarm[2] for entry in entries if (alarm := _parse_alarm(entry))
+                ]
+                self.threshold = max(thresholds, default=None)
         fired = payload.get("fired", {})
         if isinstance(fired, dict):
             self.fired = dict(fired)
 
     def save(self):
         self.path.parent.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
-        payload = {
-            "alarms": [
-                {"provider": provider, "account": account, "threshold": threshold}
-                for provider, account, threshold in sorted(self.alarms)
-            ],
-            "fired": dict(sorted(self.fired.items())),
-        }
-        write_json(self.path, payload)
+        write_json(
+            self.path,
+            {
+                "threshold": self.threshold,
+                "fired": dict(sorted(self.fired.items())),
+            },
+        )
 
-    def thresholds(self, provider, account):
-        return {
-            threshold
-            for p, a, threshold in self.alarms
-            if p == provider and a == account
-        }
-
-    def toggle(self, provider, account, threshold):
-        threshold = _normalize_threshold(threshold)
-        if threshold is None or provider not in PROVIDERS or not account:
+    def select(self, threshold):
+        value = _normalize_threshold(threshold)
+        if threshold is not None and value is None:
             raise ValueError("Invalid alarm setting.")
-        alarm = (provider, account, threshold)
-        previous_alarms = set(self.alarms)
-        previous_fired = dict(self.fired)
-        if alarm in self.alarms:
-            self.alarms.remove(alarm)
-            prefix = self._prefix(provider, account, threshold)
-            self.fired = {
-                key: value
-                for key, value in self.fired.items()
-                if not key.startswith(prefix)
-            }
-            enabled = False
-        else:
-            self.alarms.add(alarm)
-            enabled = True
+        previous_threshold, previous_fired = self.threshold, dict(self.fired)
+        self.threshold = value
+        if value is None or value != previous_threshold:
+            self.fired.clear()
         try:
             self.save()
         except OSError:
-            self.alarms, self.fired = previous_alarms, previous_fired
+            self.threshold, self.fired = previous_threshold, previous_fired
             raise
-        return enabled
-
-    @staticmethod
-    def _prefix(provider, account, threshold):
-        return _KEY_SEPARATOR.join((provider, account, f"{threshold:g}", ""))
 
     @staticmethod
     def _key(provider, account, threshold, bucket_name, window):
         return _KEY_SEPARATOR.join(
-            (
-                provider,
-                account,
-                f"{threshold:g}",
-                str(bucket_name),
-                str(window),
-            )
+            (provider, account, f"{threshold:g}", str(bucket_name), str(window))
         )
-
-    @staticmethod
-    def _selected_account(state):
-        accounts = state.get("accounts") or []
-        for row in accounts:
-            if isinstance(row, dict) and row.get("selected"):
-                return row.get("name")
-        return None
 
     def check(self, data):
         alerts = []
-        if not self.alarms:
+        if self.threshold is None:
             if self.fired:
                 self.fired.clear()
                 self._save_quietly()
             return alerts
+        threshold = self.threshold
         changed = False
-        for provider, account, threshold in sorted(self.alarms):
+        for provider in PROVIDERS:
             state = data.get(provider)
             if not isinstance(state, dict):
                 continue
-            if self._selected_account(state) != account:
+            account = active_account(state)
+            if account is None:
                 continue
             usage = state.get("usage")
             if not isinstance(usage, dict) or usage.get("error"):
@@ -220,14 +218,11 @@ class AlarmStore:
                         isinstance(remaining, bool)
                         or not isinstance(remaining, (int, float))
                         or not math.isfinite(remaining)
+                        or not 0 <= remaining <= 100
                     ):
                         continue
                     key = self._key(
-                        provider,
-                        account,
-                        threshold,
-                        bucket_name,
-                        window.get("window"),
+                        provider, account, threshold, bucket_name, window.get("window")
                     )
                     if remaining > threshold:
                         if key in self.fired:
@@ -248,14 +243,6 @@ class AlarmStore:
                     crossed.append((bucket, window))
             if crossed:
                 alerts.append(_format_alert(provider, account, threshold, crossed))
-        prefixes = tuple(
-            self._prefix(provider, account, threshold)
-            for provider, account, threshold in self.alarms
-        )
-        for key in list(self.fired):
-            if not key.startswith(prefixes):
-                del self.fired[key]
-                changed = True
         if changed:
             self._save_quietly()
         return alerts

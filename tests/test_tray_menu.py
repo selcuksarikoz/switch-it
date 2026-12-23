@@ -6,7 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from switch_it_lib import tray
 from switch_it_lib.alarms import AlarmStore
@@ -14,8 +14,10 @@ from switch_it_lib.tray import (
     TrayApp,
     _quota_summary,
     _sign_in_profile,
+    _status_summary,
     _usage_status,
 )
+from switch_it_lib.tray_settings import TraySettings
 
 
 class Item:
@@ -73,11 +75,14 @@ class TrayMenuTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.app.alarms = AlarmStore(Path(temporary.name) / "alarms.json")
+        self.app.settings = TraySettings(Path(temporary.name) / "tray.json")
+        self.app.status_text_supported = False
         self.app.icon = SimpleNamespace(
             menu=None,
             title="switch-it",
             notify=Mock(),
             update_menu=Mock(),
+            set_status_text=Mock(),
         )
         self.app.data = {
             provider: {
@@ -153,6 +158,120 @@ class TrayMenuTests(unittest.TestCase):
                 "resets",
             ):
                 self.assertNotIn(clutter, item.text)
+
+    def test_status_choice_persists_and_follows_account_usage_and_errors(self):
+        self.app.status_text_supported = True
+
+        def choices():
+            return next(
+                item
+                for item in self.app.menu().items
+                if isinstance(item, Item) and item.text == "Show beside icon"
+            ).action.items
+
+        self.assertEqual(
+            [item.text for item in choices()],
+            ["Icon only", "Codex", "Claude", "Antigravity"],
+        )
+        self.assertEqual(
+            [item.is_checked() for item in choices()], [True, False, False, False]
+        )
+        choices()[1].action(None, None)
+        self.app.icon.set_status_text.assert_called_with(
+            "work · 5h 68% · 7d 79%", "codex"
+        )
+        self.assertEqual(TraySettings(self.app.settings.path).provider, "codex")
+        self.assertEqual(
+            [item.is_checked() for item in choices()], [False, True, False, False]
+        )
+        self.app.on_ui = lambda callback: callback()
+        self.app.data["codex"]["accounts"][0]["name"] = "personal"
+        self.app.data["codex"]["usage"]["buckets"][0]["windows"][0][
+            "remaining_percent"
+        ] = 9
+        self.app.publish(self.app.data, "Updated")
+        self.app.icon.set_status_text.assert_called_with(
+            "personal · ⚠ 5h 9% · 7d 79%", "codex"
+        )
+        self.app.data["codex"]["usage"] = {"error": "Sign in required", "buckets": []}
+        self.app.refresh_menu()
+        self.app.icon.set_status_text.assert_called_with(
+            "personal · Sign in required", "codex"
+        )
+        choices()[2].action(None, None)
+        self.app.icon.set_status_text.assert_called_with(
+            "work · 5h 100% · 7d 87%", "claude"
+        )
+        choices()[3].action(None, None)
+        self.app.icon.set_status_text.assert_called_with(
+            "work · 5h 100% · 7d 50%",
+            "agy",
+        )
+        self.app.data["agy"]["accounts"] = []
+        self.app.data["agy"]["current"] = None
+        self.app.refresh_menu()
+        self.app.icon.set_status_text.assert_called_with("5h 100% · 7d 50%", "agy")
+        choices()[0].action(None, None)
+        self.app.icon.set_status_text.assert_called_with("", None)
+        self.assertIsNone(TraySettings(self.app.settings.path).provider)
+
+    def test_failed_status_save_keeps_previous_choice_and_notifies(self):
+        self.app.status_text_supported = True
+        self.app.settings.select("claude")
+        with patch.object(
+            self.app.settings, "select", side_effect=OSError("Read-only settings")
+        ):
+            self.app.select_status_provider("codex")
+        self.assertEqual(self.app.settings.provider, "claude")
+        self.app.icon.set_status_text.assert_called_with(
+            "work · 5h 100% · 7d 87%", "claude"
+        )
+        self.app.icon.notify.assert_called_once_with(
+            "Read-only settings", "Menu bar setting not saved"
+        )
+
+    def test_compact_summary_uses_tightest_group_and_keeps_details_in_tooltip(self):
+        self.app.status_text_supported = True
+        self.app.settings.select("agy")
+        state = self.app.data["agy"]
+        state["accounts"] = []
+        state["current"] = None
+        state["usage"]["buckets"] = [
+            bucket("Gemini Models", (12.4, 77.8)),
+            bucket("Claude and GPT models", (100, 100)),
+        ]
+        self.app.data["updated_at"] = "2026-12-23T12:34:56+01:00"
+        self.app.refresh_menu()
+        self.app.icon.set_status_text.assert_called_with("5h 12.4% · 7d 77.8%", "agy")
+        self.assertNotIn("No account", self.app.icon.title)
+        self.assertIn("Gemini · 5h 12.4% left · Week 77.8% left", self.app.icon.title)
+        self.assertIn("Claude/GPT · 5h 100% left · Week 100% left", self.app.icon.title)
+        self.assertIn("Updated 2026-12-23 12:34:56+01:00", self.app.icon.title)
+        # A later refresh can make another model group the limiting one.
+        state["usage"]["buckets"][1]["windows"][0]["remaining_percent"] = 5
+        self.app.refresh_menu()
+        self.app.icon.set_status_text.assert_called_with("⚠ 5h 5% · 7d 77.8%", "agy")
+
+    def test_long_account_names_are_shortened_only_in_the_status_text(self):
+        self.app.status_text_supported = True
+        self.app.settings.select("codex")
+        state = self.app.data["codex"]
+        state["accounts"] = []
+        state["current"] = "very-long-current-account@example.test"
+        self.app.refresh_menu()
+        self.app.icon.set_status_text.assert_called_with(
+            "very-long-current… · 5h 68% · 7d 79%", "codex"
+        )
+        self.assertIn("very-long-current-account@example.test", self.app.icon.title)
+
+    def test_compact_claude_summary_uses_shared_windows_and_handles_empty_usage(self):
+        state = self.app.data["claude"]
+        state["usage"]["buckets"].append(bucket("Claude Opus", (1, 2)))
+        self.assertEqual(_status_summary("claude", state), "5h 100% · 7d 87%")
+        state["usage"]["buckets"] = []
+        self.assertEqual(_status_summary("claude", state), "Usage unavailable")
+        state["usage"]["buckets"] = [bucket("Claude Opus", (1, 2))]
+        self.assertEqual(_status_summary("claude", state), "⚠ 5h 1% · ⚠ 7d 2%")
 
     def test_account_actions_and_reset_details_remain_accessible_in_submenu(self):
         for provider in ("Codex", "Claude", "Antigravity"):
@@ -360,9 +479,7 @@ class TrayMenuTests(unittest.TestCase):
             about.action(None, about)
         command = popen.call_args.args[0]
         self.assertEqual(command[:2], ["/usr/bin/zenity", "--info"])
-        self.assertEqual(
-            command[command.index("--window-icon") + 1], "switch-it"
-        )
+        self.assertEqual(command[command.index("--window-icon") + 1], "switch-it")
         self.assertIn("Made with ♥ in Stuttgart", command[-1])
         self.app.notify.assert_not_called()
         with (
@@ -381,7 +498,12 @@ class TrayMenuTests(unittest.TestCase):
         self.assertEqual([item.text for item in items].count("Refreshing…"), 1)
         progress = next(item for item in items if item.text == "Refreshing…")
         self.assertFalse(progress.options["enabled"])
-        for provider in (item for item in items if isinstance(item.action, Menu)):
+        for provider in (
+            item
+            for item in items
+            if isinstance(item.action, Menu)
+            and item.text.startswith(("Codex", "Claude", "Antigravity"))
+        ):
             for account in provider.action.items:
                 if isinstance(account, Item) and callable(account.action):
                     self.assertFalse(account.options["enabled"])
@@ -393,92 +515,99 @@ class TrayMenuTests(unittest.TestCase):
             [item.text for item in self.app.menu().items if isinstance(item, Item)],
         )
 
-    def test_alarm_menu_toggles_thresholds_for_selected_accounts(self):
-        alarms = next(
+    def alarm_choices(self):
+        submenu = next(
             item
             for item in self.app.menu().items
             if isinstance(item, Item) and item.text == "Alarms"
-        )
-        groups = [item for item in alarms.action.items if isinstance(item, Item)]
-        self.assertEqual(
-            [group.text for group in groups],
-            ["Codex · work", "Claude · work", "Antigravity · work"],
-        )
-        choices = [item for item in groups[0].action.items if isinstance(item, Item)]
+        ).action
+        return [
+            item
+            for item in submenu.items
+            if isinstance(item, Item) and callable(item.action)
+        ]
+
+    def test_alarm_menu_selects_one_global_threshold_and_persists(self):
+        choices = self.alarm_choices()
         self.assertEqual(
             [choice.text for choice in choices],
             [
+                "Off",
                 "Alert at ≤ 50%",
                 "Alert at ≤ 25%",
                 "Alert at ≤ 10%",
                 "Alert at ≤ 5%",
             ],
         )
-        self.assertTrue(all(not choice.is_checked() for choice in choices))
-
-        choices[1].action(None, None)
-        self.assertEqual(self.app.alarms.thresholds("codex", "work"), {25})
-        self.app.icon.update_menu.assert_called_once()
-        refreshed = next(
-            item
-            for item in self.app.menu().items
-            if isinstance(item, Item) and item.text == "Alarms"
-        )
-        codex = next(
-            item
-            for item in refreshed.action.items
-            if isinstance(item, Item) and item.text == "Codex · work"
-        )
-        codex_choices = [item for item in codex.action.items if isinstance(item, Item)]
         self.assertEqual(
-            [choice.is_checked() for choice in codex_choices],
-            [False, True, False, False],
+            [choice.is_checked() for choice in choices],
+            [True, False, False, False, False],
         )
-        codex_choices[1].action(None, None)
-        self.assertEqual(self.app.alarms.thresholds("codex", "work"), set())
-
-    def test_alarm_menu_asks_for_selected_account_first(self):
-        for provider in ("codex", "claude", "agy"):
-            for row in self.app.data[provider]["accounts"]:
-                row["selected"] = False
-        alarms = next(
-            item
-            for item in self.app.menu().items
-            if isinstance(item, Item) and item.text == "Alarms"
+        choices[2].action(None, None)
+        self.assertEqual(self.app.alarms.threshold, 25)
+        self.assertEqual(AlarmStore(self.app.alarms.path).threshold, 25)
+        self.assertEqual(
+            [choice.is_checked() for choice in self.alarm_choices()],
+            [False, False, True, False, False],
         )
-        children = [item for item in alarms.action.items if isinstance(item, Item)]
-        self.assertEqual(len(children), 1)
-        self.assertEqual(children[0].text, "Select an account first")
-        self.assertFalse(children[0].options["enabled"])
+        self.alarm_choices()[3].action(None, None)
+        self.assertEqual(
+            [choice.is_checked() for choice in self.alarm_choices()],
+            [False, False, False, True, False],
+        )
+        self.alarm_choices()[0].action(None, None)
+        self.assertIsNone(self.app.alarms.threshold)
+        self.assertIsNone(AlarmStore(self.app.alarms.path).threshold)
 
-    def test_alarm_toggle_shows_notification_when_current_quota_is_low(self):
-        self.app.data["codex"]["usage"]["buckets"] = [
+    def test_global_alarm_can_be_set_before_signing_in(self):
+        for state in self.app.data.values():
+            state["accounts"] = []
+            state["current"] = None
+            state["usage"] = {"error": "Sign in required", "buckets": []}
+        self.alarm_choices()[2].action(None, None)
+        self.assertEqual(self.app.alarms.threshold, 25)
+        self.app.icon.notify.assert_not_called()
+
+    def test_migrated_custom_global_threshold_remains_visible_and_checked(self):
+        self.app.alarms.select(12.5)
+        choices = self.alarm_choices()
+        self.assertEqual(
+            [choice.text for choice in choices if choice.is_checked()],
+            ["Alert at ≤ 12.5%"],
+        )
+
+    def test_one_alarm_applies_to_all_providers_and_new_active_accounts(self):
+        for state in self.app.data.values():
+            state["usage"]["buckets"][0]["windows"][0]["remaining_percent"] = 8
+        # A readable quota with no local account name must still be monitored.
+        self.app.data["agy"]["accounts"] = []
+        self.app.data["agy"]["current"] = None
+        self.app.select_alarm(10)
+        self.assertEqual(
+            {call.args[1] for call in self.app.icon.notify.call_args_list},
             {
-                "name": "codex",
-                "plan": None,
-                "credits": None,
-                "windows": [
-                    {
-                        "window": "primary",
-                        "duration_minutes": 300,
-                        "remaining_percent": 8,
-                        "resets_at": None,
-                    }
-                ],
-            }
-        ]
-        self.app.toggle_alarm("codex", "work", 10)
-        self.assertEqual(
-            self.app.icon.notify.call_args,
-            call(
-                "5h 8% left (alarm threshold: 10%)",
                 "Quota alert · Codex · work",
-            ),
+                "Quota alert · Claude · work",
+                "Quota alert · Antigravity · Active login",
+            },
         )
+        self.app.icon.notify.reset_mock()
+        self.app.data["codex"]["accounts"][0]["selected"] = False
+        self.app.data["codex"]["accounts"][1]["selected"] = True
+        self.app.check_alarms()
+        self.app.icon.notify.assert_called_once()
+        message, title = self.app.icon.notify.call_args.args
+        self.assertEqual(title, "Quota alert · Codex · personal")
+        self.assertTrue(message.startswith("5h 8% left"))
+        self.assertEqual(self.app.alarms.threshold, 10)
+        self.app.select_alarm(None)
+        self.app.icon.notify.reset_mock()
+        self.app.check_alarms()
+        self.app.icon.notify.assert_not_called()
 
-    def test_alarm_toggle_reports_save_failure_without_crashing(self):
-        with patch.object(self.app.alarms, "toggle", side_effect=OSError("disk full")):
-            self.app.toggle_alarm("codex", "work", 25)
+    def test_alarm_select_reports_save_failure_without_crashing(self):
+        with patch.object(self.app.alarms, "select", side_effect=OSError("disk full")):
+            self.app.select_alarm(25)
         self.assertEqual(self.app.message, "disk full")
         self.app.icon.notify.assert_called_once_with("disk full", "Alarm not saved")
         self.app.icon.update_menu.assert_called_once()

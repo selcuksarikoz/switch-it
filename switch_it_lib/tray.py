@@ -25,6 +25,7 @@ from .constants import (
     PROVIDER_LABELS,
 )
 from .desktop import quota_lines, snapshot, window_label
+from .tray_settings import TraySettings
 from .ui import ArgumentParser, notice
 
 # Worker command that asks macOS for Claude Keychain access, then refreshes.
@@ -42,7 +43,11 @@ LINUX_TERMINALS = (
 def _icon_class(pystray):
     if sys.platform != "darwin":
         return pystray.Icon
-    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+    from AppKit import (
+        NSApplication,
+        NSApplicationActivationPolicyAccessory,
+        NSImageLeading,
+    )
 
     # The bundle launches Python through uv, so LSUIElement on the outer .app
     # alone does not control Python's activation policy. Also covers CLI starts.
@@ -51,13 +56,57 @@ def _icon_class(pystray):
     )
 
     class MenuBarIcon(pystray.Icon):
+        HAS_STATUS_TEXT = True
+        _status_provider = None
+        _provider_icon_image = None
+
+        def set_status_text(self, text, provider=None):
+            if provider != self._status_provider:
+                self._provider_icon_image = (
+                    _provider_image(provider, self._status_bar.thickness())
+                    if provider
+                    else None
+                )
+                self._status_provider = provider
+            self._status_text = text
+            if self.visible:
+                self._assert_image()
+            self._update_title()
+
+        def _update_title(self):
+            super()._update_title()
+            button = self._status_item.button()
+            text = getattr(self, "_status_text", "")
+            button.setImagePosition_(NSImageLeading)
+            button.setTitle_(" " + text if text else "")
+
         def _assert_image(self):
             super()._assert_image()
             # pystray 0.19.5 exposes no template-image option. Mark its cached
             # NSImage so macOS supplies the correct light/dark/selected color.
             self._icon_image.setTemplate_(True)
+            self._status_item.button().setImage_(
+                self._provider_icon_image or self._icon_image
+            )
 
     return MenuBarIcon
+
+
+def _provider_image(provider, height):
+    """Use the provider mark in place of the app icon, including on Retina displays."""
+    from AppKit import NSImage
+    from Foundation import NSData
+
+    data = (
+        files("switch_it_lib")
+        .joinpath("assets", "providers", f"{provider}.png")
+        .read_bytes()
+    )
+    image = NSImage.alloc().initWithData_(NSData.dataWithBytes_length_(data, len(data)))
+    size = round(height * 0.73)
+    image.setSize_((size, size))
+    image.setTemplate_(True)
+    return image
 
 
 def _label(value):
@@ -157,6 +206,51 @@ def _quota_summary(provider, state):
             name = ""
         lines.append((name + " · " if name else "") + " · ".join(parts))
     return lines or ["Usage unavailable"]
+
+
+def _status_summary(provider, state):
+    """Show two shared limits, using the tightest model group for each duration."""
+    usage = state["usage"]
+    if usage["error"]:
+        return _usage_status(provider, state)
+    windows = [window for bucket in usage["buckets"] for window in bucket["windows"]]
+    if provider == "claude":
+        shared = [
+            window
+            for window in windows
+            if window["window"] in ("five_hour", "seven_day")
+        ]
+        if shared:
+            windows = shared
+    limits = {}
+    for window in windows:
+        duration = window["duration_minutes"]
+        key = (duration, "" if duration else window["window"])
+        if (
+            key not in limits
+            or window["remaining_percent"] < limits[key]["remaining_percent"]
+        ):
+            limits[key] = window
+    parts = []
+    for key in sorted(limits, key=lambda key: (key[0] or float("inf"), key[1]))[:2]:
+        window = limits[key]
+        label = "7d" if window["duration_minutes"] == 10080 else window_label(window)
+        remaining = window["remaining_percent"]
+        warning = "⚠ " if remaining <= 10 else ""
+        parts.append(f"{warning}{label} {remaining:g}%")
+    return " · ".join(parts) or "Usage unavailable"
+
+
+def _status_tooltip(data, provider):
+    state = data[provider]
+    account = _selected_account(state) or state.get("current")
+    title = PROVIDER_LABELS[provider] + (f" · {_label(account)}" if account else "")
+    lines = [title, *_quota_summary(provider, state)]
+    if provider == "agy" and not state["usage"]["error"]:
+        lines.append("Menu bar: lowest remaining quota per time window")
+    if data.get("updated_at"):
+        lines.append("Updated " + data["updated_at"].replace("T", " "))
+    return "\n".join(lines)
 
 
 def _login_command(provider, name):
@@ -363,12 +457,15 @@ class TrayApp:
         self.interval = interval
         self.data = snapshot()
         self.alarms = AlarmStore()
+        self.settings = TraySettings()
+        self.status_text_supported = getattr(icon_class, "HAS_STATUS_TEXT", False)
         self.message = "Ready"
         self.busy = False
         self.commands = queue.Queue()
         self.stopping = threading.Event()
         self.worker = None
         self.icon = icon_class("switch-it", image, "switch-it", menu=self.menu())
+        self.refresh_status_text()
 
     def on_ui(self, callback):
         # AppKit requires all menu mutations to run on the main thread.
@@ -380,8 +477,39 @@ class TrayApp:
             callback()
 
     def refresh_menu(self):
+        self.refresh_status_text()
         self.icon.menu = self.menu()
         self.icon.update_menu()
+
+    def refresh_status_text(self):
+        selected_name = _selected_account(self.data["codex"])
+        self.icon.title = "switch-it" + (f" · {selected_name}" if selected_name else "")
+        if not self.status_text_supported:
+            return
+        provider = self.settings.provider
+        text = ""
+        if provider:
+            state = self.data[provider]
+            account = _selected_account(state) or state.get("current")
+            # A readable quota does not imply the profile name is available.
+            # Never mistake missing identity metadata for a signed-out account.
+            account = _label(account).split("@", 1)[0] if account else ""
+            if len(account) > 18:
+                account = account[:17] + "…"
+            summary = _status_summary(provider, state)
+            text = f"{account} · {summary}" if account else summary
+            self.icon.title = _status_tooltip(self.data, provider)
+        self.icon.set_status_text(_label(text), provider)
+
+    def select_status_provider(self, provider):
+        try:
+            self.settings.select(provider)
+        except (OSError, ValueError) as error:
+            self.message = _label(error)
+            self.refresh_menu()
+            self.notify("Menu bar setting not saved", self.message)
+            return
+        self.refresh_menu()
 
     def notify(self, title, message):
         send = getattr(self.icon, "notify", None)
@@ -397,9 +525,9 @@ class TrayApp:
         for title, message in self.alarms.check(self.data):
             self.notify(title, message)
 
-    def toggle_alarm(self, provider, account, threshold):
+    def select_alarm(self, threshold):
         try:
-            self.alarms.toggle(provider, account, threshold)
+            self.alarms.select(threshold)
         except (OSError, ValueError) as error:
             self.message = _label(error)
             self.refresh_menu()
@@ -413,10 +541,6 @@ class TrayApp:
             if self.stopping.is_set():
                 return
             self.data, self.message, self.busy = data, message, False
-            selected_name = _selected_account(data["codex"])
-            self.icon.title = "switch-it" + (
-                f" · {selected_name}" if selected_name else ""
-            )
             self.refresh_menu()
             if notification:
                 self.notify(*notification)
@@ -533,9 +657,9 @@ class TrayApp:
         def keychain_action(icon, menu_item):
             self.allow_keychain()
 
-        def alarm_action(provider, account, threshold):
+        def alarm_action(threshold):
             def toggle(icon, menu_item):
-                self.toggle_alarm(provider, account, threshold)
+                self.select_alarm(threshold)
 
             return toggle
 
@@ -636,31 +760,62 @@ class TrayApp:
                     )
                 else:
                     entries.append(item(_label(line), None, enabled=False))
-        alarm_groups = []
-        for provider in ("codex", "claude", "agy"):
-            selected = _selected_account(self.data[provider])
-            if not selected:
-                continue
-            active = self.alarms.thresholds(provider, selected)
-            alarm_groups.append(
+        threshold = self.alarms.threshold
+        choices = list(ALARM_THRESHOLDS)
+        if threshold is not None and threshold not in choices:
+            choices.append(threshold)
+            choices.sort(reverse=True)
+        entries.extend(
+            [
+                menu.SEPARATOR,
                 item(
-                    _label(f"{PROVIDER_LABELS[provider]} · {selected}"),
+                    "Alarms",
                     menu(
                         *[
                             item(
-                                _label(f"Alert at ≤ {threshold:g}%"),
-                                alarm_action(provider, selected, threshold),
-                                # pystray requires a callable, not a bool.
-                                checked=lambda menu_item, on=threshold in active: on,
+                                "Off" if value is None else f"Alert at ≤ {value:g}%",
+                                alarm_action(value),
+                                checked=lambda menu_item, value=value: (
+                                    self.alarms.threshold == value
+                                ),
+                                radio=True,
                             )
-                            for threshold in ALARM_THRESHOLDS
+                            for value in (None, *choices)
+                        ],
+                        menu.SEPARATOR,
+                        item("Applies to all active accounts", None, enabled=False),
+                    ),
+                ),
+            ]
+        )
+        if self.status_text_supported:
+
+            def status_action(provider):
+                def select(icon, menu_item):
+                    self.select_status_provider(provider)
+
+                return select
+
+            entries.append(
+                item(
+                    "Show beside icon",
+                    menu(
+                        *[
+                            item(
+                                "Icon only"
+                                if provider is None
+                                else PROVIDER_LABELS[provider],
+                                status_action(provider),
+                                checked=lambda menu_item, p=provider: (
+                                    self.settings.provider == p
+                                ),
+                                radio=True,
+                            )
+                            for provider in (None, "codex", "claude", "agy")
                         ]
                     ),
                 )
             )
-        if not alarm_groups:
-            alarm_groups.append(item("Select an account first", None, enabled=False))
-        entries.extend([menu.SEPARATOR, item("Alarms", menu(*alarm_groups))])
         if (
             not self.busy
             and self.message not in ("Ready", "Updated")

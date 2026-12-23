@@ -296,6 +296,7 @@ class WindowsLaunchTests(unittest.TestCase):
 class TraySignInTests(unittest.TestCase):
     def make_app(self):
         app = object.__new__(tray.TrayApp)
+        app.status_text_supported = False
         app.data = {
             provider: {
                 "accounts": [
